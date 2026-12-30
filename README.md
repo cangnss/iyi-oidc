@@ -159,11 +159,13 @@ Signing in says who somebody is, not that they may come in: everybody has a Goog
 - **One company:** `OidcClient.google(id, secret, callback, domain: "company.com")` takes only the accounts of that Google Workspace, and `tenant: "company.com"` does the same at Microsoft.
 - **People you have added:** at the first sign-in, look for a user of yours with `who.email`, *only if* `who.email_verified` is true, and store `issuer` and `subject` with it. From then on find them by those.
 
-**Never match by an address that is not verified.** Anybody can open a Microsoft tenant and write your address into it. Microsoft does not vouch for addresses, so `email_verified` is false there.
+**Never match by an address that is not verified.** Anybody can open a Microsoft tenant and write your address into it. Microsoft does not vouch for addresses, so `email_verified` is always false there. Google vouches fully for `@gmail.com` and for the domain in the claim `hd`; of another address it says that it was the user's once.
+
+**Adding Google to an account that is signed in already** needs a form with your CSRF token, sent by POST, before `send_to_sign_in`. A plain link can be followed from any other site, and would let somebody tie their own Google account to your user's.
 
 ## When it fails
 
-An error is a value, `OidcError`, with a `message` for your log, a `kind`, and the provider's own `code` where it gave one ("access_denied"):
+An error is a value, `OidcError`, with a `message` for your log and not for the page (some of its words may come from anybody), a `kind`, and the provider's own `code` where it gave one ("access_denied"):
 
 | `kind` | What happened | What to do |
 |---|---|---|
@@ -196,7 +198,7 @@ What is seen most often:
 ```iyi
 OidcClient.google(client_id, secret, redirect_uri, domain: nil, prompt: nil)
 OidcClient.microsoft(client_id, secret, redirect_uri, tenant, prompt: nil)
-OidcClient.new(issuer, client_id, secret, redirect_uri, scope: "openid email profile", domain: nil, prompt: nil, timeout_ms: 10000)
+OidcClient.new(issuer, client_id, secret, redirect_uri, scope: "openid email profile", domain: nil, prompt: nil, timeout_ms: 10000, keep_s: 3600)
 
 send_to_sign_in(env, client) # Nil | OidcError | Cancelled
 signed_in(env, client)       # Identity | OidcError | Cancelled
@@ -206,6 +208,7 @@ client.userinfo(who)         # Hash(String, Any) | OidcError | Cancelled
 - `prompt: "select_account"` lets the user choose the account each time.
 - Make a client once, when the program starts. All cores may use it at once, and it remembers the provider's keys for an hour.
 - After `signed_in` the session has a new id, and what was in it is still there.
+- One sign-in waits at a time in each browser: of two tabs, the one opened last goes through.
 
 ### Without iyi-web
 

@@ -31,7 +31,7 @@ end
 
 get "/sign-in" do |env|
   failed = send_to_sign_in(env, PROVIDER)
-  failed.is_a?(OidcError) ? env.halt(503, failed.message) : nil
+  failed.is_a?(OidcError) ? env.halt(503, HTML.escape(failed.message)) : nil
 end
 
 get "/callback" do |env|
@@ -42,7 +42,8 @@ get "/callback" do |env|
     session(env)["name"] = who.name || who.email || who.subject
     env.redirect("/", 303)
   in OidcError
-    env.halt(401, who.message)
+    # The words may be anybody's: never on a page as they are.
+    env.halt(401, HTML.escape(who.message))
   in Cancelled
     env.halt(503)
   end

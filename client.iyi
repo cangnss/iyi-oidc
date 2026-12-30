@@ -14,7 +14,7 @@ module client
 import std/base64::{Base64}
 import std/crypto::{Subtle}
 import std/digest::{SHA256}
-import std/http::{HTTP, HTTPError}
+import std/http::{BodyReader, HTTP, HTTPError}
 import std/int
 import std/json::{Any, JSON}
 import std/mutex::{Mutex}
@@ -45,7 +45,16 @@ pub class OidcError
   # What the provider calls it: "access_denied", "invalid_grant"...
   getter code : String?
 
-  def initialize(@kind : OidcKind, @message : String, @code : String? = nil)
+  # Some of the words come from the provider, or from whoever wrote the address
+  # that the browser came back to: no line breaks, or a log could be forged,
+  # and no more than a line of them.
+  def initialize(@kind : OidcKind, message : String, code : String? = nil)
+    @message = OidcError.plain(message, 500)
+    @code = code.nil? ? nil : OidcError.plain(code, 100)
+  end
+
+  def self.plain(text : String, most : Int32) : String
+    text.chars.first(most).map { |char| char.ord < 32 || char.ord == 127 || char.ord == 0x85 || char.ord == 0x2028 || char.ord == 0x2029 ? ' ' : char }.join
   end
 end
 
@@ -107,9 +116,11 @@ end
 
 struct Known
   getter value : String
+  # When it was fetched, and until when it is not asked for again.
   getter at : Float64
+  getter fresh_until : Float64
 
-  def initialize(@value : String, @at : Float64)
+  def initialize(@value : String, @at : Float64, @fresh_until : Float64)
   end
 end
 
@@ -131,8 +142,8 @@ pub class OidcClient
   LASTS = 600
   # How far the provider's clock may be from ours, in seconds.
   SKEW = 60
-  # How long what the provider says of itself is believed, in seconds.
-  KEEP = 3600
+  # How long what is known of the provider will do while it is away, in seconds.
+  AT_MOST = 86400
   # A key nobody has heard of makes the keys be asked for again, at most this
   # often, in seconds: anybody can send one.
   AGAIN = 30
@@ -149,13 +160,16 @@ pub class OidcClient
   @domain : String?
   @prompt : String?
   @timeout_ms : Int32
+  @keep_s : Int32
   @kept : Mutex(Hash(String, Known))
 
   # Any provider: *issuer* is its address, as in "https://keycloak.example/realms/main".
   # *redirect_uri* is where the browser comes back to, exactly as the provider
   # has it. *domain* lets in only the accounts of that Google Workspace.
   # *prompt* is sent along: "select_account" lets the user choose each time.
-  def initialize(@issuer : String, @client_id : String, @secret : String, @redirect_uri : String, @scope : String = "openid email profile", @domain : String? = nil, @prompt : String? = nil, @timeout_ms : Int32 = 10000)
+  # *keep_s* is how long what the provider says of itself, and its keys, are
+  # believed before they are asked for again.
+  def initialize(@issuer : String, @client_id : String, @secret : String, @redirect_uri : String, @scope : String = "openid email profile", @domain : String? = nil, @prompt : String? = nil, @timeout_ms : Int32 = 10000, @keep_s : Int32 = 3600)
     raise "OidcClient: the client id is empty" if @client_id == ""
     raise "OidcClient: the client secret is empty" if @secret == ""
     raise "OidcClient: #{@issuer.inspect} is no https:// address" unless OidcClient.safe?(@issuer)
@@ -177,13 +191,19 @@ pub class OidcClient
     OidcClient.new("#{MICROSOFT}#{tenant}/v2.0", client_id, secret, redirect_uri, prompt: prompt)
   end
 
-  # https://, or http:// to this computer, for trying things out.
+  # https://, or http:// to this computer, for trying things out. Not one with
+  # a user name in it, which reads as another host than it is, nor with a
+  # fragment.
   def self.safe?(url : String) : Bool
-    return true if url.starts_with?("https://") && url.bytesize > 8
-    {"http://localhost", "http://127.0.0.1", "http://[::1]"}.each do |here|
-      return true if url == here || url.starts_with?("#{here}:") || url.starts_with?("#{here}/")
+    return false if url.bytes.any? { |byte| byte <= 32_u8 || byte >= 127_u8 || byte == 92_u8 }
+    uri = URI.parse?(url)
+    return false if uri.nil? || !uri.userinfo.nil? || !uri.fragment.nil?
+    host = uri.hostname || ""
+    case uri.scheme
+    when "https" then host != ""
+    when "http"  then host == "localhost" || host == "127.0.0.1" || host == "::1"
+    else              false
     end
-    false
   end
 
   # The secret stays out of logs.
@@ -224,20 +244,24 @@ pub class OidcClient
   # A ticket is good for one time: forget it before this is called.
   def finish(ticket : Ticket, query : String) : Identity | OidcError | Cancelled
     said = Params.parse(query)
+    # Said twice, it could be read in two ways (RFC 6749, 3.1).
+    ["state", "code", "iss", "error"].each do |name|
+      return OidcError.new(OidcKind::Mismatch, "the answer has two of #{name}") if said.fetch_all(name).size > 1
+    end
     state = said["state"]? || ""
     if state == "" || !Subtle.constant_time_compare(state, ticket.state)
       return OidcError.new(OidcKind::Mismatch, "this answer belongs to another sign-in")
     end
     age = Time.utc.to_unix - ticket.begun_at
     return OidcError.new(OidcKind::Mismatch, "the sign-in took too long") if age > LASTS || age < -SKEW
-    if refused = said["error"]?
-      return OidcError.new(OidcKind::Refused, said["error_description"]? || refused, refused)
-    end
     provider = provider()!
     # Which provider it is that answers (RFC 9207), where it says so.
     from = said["iss"]?
     if from.nil? ? provider.names_issuer : provider.issuer.includes?("{tenantid}") ? !from.starts_with?(MICROSOFT) : from != provider.issuer
       return OidcError.new(OidcKind::Mismatch, "this answer comes from another provider")
+    end
+    if refused = said["error"]?
+      return OidcError.new(OidcKind::Refused, said["error_description"]? || refused, refused)
     end
     code = said["code"]? || ""
     return OidcError.new(OidcKind::Mismatch, "the answer has no code") if code == ""
@@ -256,7 +280,10 @@ pub class OidcClient
     provider = provider()!
     url = provider.userinfo_url
     return OidcError.new(OidcKind::Setup, "the provider has no userinfo") if url.nil?
+    # The token of one provider is nothing to show to another.
+    return OidcError.new(OidcKind::Setup, "this user is not of this provider") unless issued_by?(who.issuer, provider.issuer, text(who.claims, "tid"))
     return OidcError.new(OidcKind::Setup, "there is no access token to ask with") if who.access_token == ""
+    return OidcError.new(OidcKind::Provider, "the provider's access token cannot be sent") if who.access_token.bytes.any? { |byte| byte <= 32_u8 || byte >= 127_u8 }
     said = ask("GET", url, {"Authorization" => "Bearer #{who.access_token}", "Accept" => "application/json"}, "")!
     return OidcError.new(OidcKind::Token, "userinfo is about another user") if text(said, "sub") != who.subject
     said
@@ -313,6 +340,9 @@ pub class OidcClient
   end
 
   private def verified?(claims : Hash(String, Any)) : Bool
+    # Microsoft does not vouch for addresses, and lets a tenant add claims of
+    # its own.
+    return false if (text(claims, "iss") || "").starts_with?(MICROSOFT)
     said = claims["email_verified"]?
     return false if said.nil?
     # Some write it as a word.
@@ -339,18 +369,29 @@ pub class OidcClient
   # Discovery).
   private def provider : Provider | OidcError | Cancelled
     base = @issuer.ends_with?("/") ? @issuer[0, @issuer.bytesize - 1] : @issuer
-    said = kept("#{base}/.well-known/openid-configuration", false)!
+    url = "#{base}/.well-known/openid-configuration"
+    found = described(base, kept(url, "issuer", false)!)
+    # What cannot be right is asked for anew the next time.
+    @kept.lock { |all| all.delete(url) }! if found.is_a?(OidcError)
+    found
+  end
+
+  private def described(base : String, said : Hash(String, Any)) : Provider | OidcError
     issuer = text(said, "issuer") || ""
     # Of a tenant asked for by its domain Microsoft names the id.
     if issuer != @issuer && !(@issuer.starts_with?(MICROSOFT) && issuer.starts_with?(MICROSOFT))
       return OidcError.new(OidcKind::Setup, "the provider at #{@issuer} calls itself #{issuer.inspect}")
     end
+    # Everybody's tenant only where everybody's was asked for.
+    if issuer.includes?("{tenantid}") && !["common", "organizations", "consumers"].any? { |all| base == "#{MICROSOFT}#{all}/v2.0" }
+      return OidcError.new(OidcKind::Setup, "the provider at #{@issuer} does not name its tenant")
+    end
     urls = {"authorization_endpoint", "token_endpoint", "jwks_uri"}.map { |name| text(said, name) || "" }
     urls.each do |url|
-      return OidcError.new(OidcKind::Setup, "the provider at #{@issuer} does not say where to sign in safely") unless OidcClient.safe?(url)
+      return OidcError.new(OidcKind::Setup, "the provider at #{@issuer} does not say where to sign in safely") unless reachable?(url)
     end
     info = text(said, "userinfo_endpoint")
-    info = nil if info && !OidcClient.safe?(info)
+    info = nil if info && !reachable?(info)
     ways = said["token_endpoint_auth_methods_supported"]?
     listed = ways.nil? ? nil : ways.as_a?
     # Basic is what it is when nothing is said (Discovery, 3).
@@ -359,9 +400,15 @@ pub class OidcClient
     Provider.new(issuer, urls[0], urls[1], urls[2], info, basic, !names.nil? && names.as_bool? == true)
   end
 
+  # An https:// provider has nothing to do on http://, not even on this
+  # computer.
+  private def reachable?(url : String) : Bool
+    OidcClient.safe?(url) && (url.starts_with?("https://") || !@issuer.starts_with?("https://"))
+  end
+
   # The keys that may have signed it. *again* asks the provider for new ones.
   private def keys_for(provider : Provider, kid : String?, algorithm : String, again : Bool) : Array(Any) | OidcError | Cancelled
-    said = kept(provider.keys_url, again)!
+    said = kept(provider.keys_url, "keys", again)!
     list = said["keys"]?
     found = [] of Any
     keys = list.nil? ? nil : list.as_a?
@@ -375,23 +422,26 @@ pub class OidcClient
     found
   end
 
-  # What is at *url*, from memory while it is fresh.
-  private def kept(url : String, again : Bool) : Hash(String, Any) | OidcError | Cancelled
+  # What is at *url*, from memory while it is fresh. Only an answer that has
+  # *needed* in it is remembered: a page of some proxy in between is not.
+  private def kept(url : String, needed : String, again : Bool) : Hash(String, Any) | OidcError | Cancelled
     now = Time.monotonic.total_seconds
     known = @kept.get { |all| all[url]? }
     return known if known.is_a?(Cancelled)
-    unless known.nil? || now - known.at > (again ? AGAIN : KEEP)
-      return parsed(known.value)
-    end
+    return parsed(known.value) if known && (again ? now - known.at <= AGAIN : now < known.fresh_until)
     body = fetch("GET", url, {"Accept" => "application/json"}, "")
-    if body.is_a?(OidcError)
-      # The old ones do for a while when the provider is away.
-      return known.nil? || again || now - known.at > KEEP * 24 ? body : parsed(known.value)
-    end
     return body if body.is_a?(Cancelled)
-    read = parsed(body)!
-    @kept.lock { |all| all[url] = Known.new(body, now) }!
-    read
+    read = body.is_a?(OidcError) ? body : parsed(body)
+    read = OidcError.new(OidcKind::Provider, "the provider's answer has no #{needed}") if read.is_a?(Hash) && !read.has_key?(needed)
+    if body.is_a?(String) && read.is_a?(Hash)
+      @kept.lock { |all| all[url] = Known.new(body, now, now + @keep_s) }!
+      return read
+    end
+    # The old one does for a day when the provider is away, and nobody waits
+    # for it again until a while has passed.
+    return read if known.nil? || again || now - known.at > AT_MOST
+    @kept.lock { |all| all[url] = Known.new(known.value, known.at, now + AGAIN) }!
+    parsed(known.value)
   end
 
   private def ask(method : String, url : String, headers : Hash(String, String), body : String) : Hash(String, Any) | OidcError | Cancelled
@@ -407,8 +457,10 @@ pub class OidcClient
   # No redirect is followed: the secret goes where it is meant to, or nowhere.
   private def fetch(method : String, url : String, headers : Hash(String, String), body : String) : String | OidcError | Cancelled
     host = url.split("/")[2]? || url
+    # The client's own limit is on each pause; this one is on the whole.
+    ends = Time.monotonic.total_milliseconds + @timeout_ms * 2
     answer = HTTP.open(method, url, headers, body, redirects: 0, timeout_ms: @timeout_ms) do |response|
-      {response.status, response.body_io.read_all(MOST)}
+      {response.status, whole(response.body_io, ends)}
     end
     case answer
     in Cancelled              then return answer
@@ -424,6 +476,21 @@ pub class OidcClient
       why = told.nil? ? nil : text(told, "error_description")
       OidcError.new(OidcKind::Provider, "#{host} answered #{status}#{code ? ", #{code}" : ""}#{why ? ": #{why}" : ""}", code)
     end
+  end
+
+  private def whole(body : BodyReader, ends : Float64) : String | HTTPError | SocketError | Cancelled
+    pieces = [] of String
+    size = 0_i64
+    loop do
+      piece = body.read
+      return piece unless piece.is_a?(String)
+      break if piece == ""
+      size += piece.bytesize
+      return HTTPError.new("it is too long") if size > MOST
+      return HTTPError.new("it took too long") if Time.monotonic.total_milliseconds > ends
+      pieces << piece
+    end
+    pieces.join
   end
 
   private def text(said : Hash(String, Any), name : String) : String?

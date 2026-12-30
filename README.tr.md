@@ -159,11 +159,13 @@ Giriş, kişinin kim olduğunu söyler, içeri girebileceğini değil. Google he
 - **Tek şirket:** `OidcClient.google(id, secret, callback, domain: "firma.com")` yalnızca o Google Workspace'in hesaplarını alır. Microsoft'ta aynı işi `tenant: "firma.com"` yapar.
 - **Senin eklediğin kişiler:** ilk girişte, *yalnızca* `who.email_verified` doğruysa, kendi kullanıcıların arasında `who.email` adresini ara ve bulduğun kayda `issuer` ile `subject` değerlerini yaz. Sonraki girişlerde bu ikisiyle bul.
 
-**Doğrulanmamış adresle asla eşleştirme.** Herkes kendi Microsoft kiracısını açıp içine senin adresini yazabilir. Microsoft adrese kefil olmaz, bu yüzden orada `email_verified` yanlıştır.
+**Doğrulanmamış adresle asla eşleştirme.** Herkes kendi Microsoft kiracısını açıp içine senin adresini yazabilir. Microsoft adrese kefil olmaz, bu yüzden orada `email_verified` hep yanlıştır. Google, `@gmail.com` adreslerine ve `hd` bilgisindeki alan adına tam kefildir; başka bir adres için yalnızca bir zamanlar kullanıcının olduğunu söyler.
+
+**Zaten giriş yapmış bir hesaba Google bağlayacaksan**, `send_to_sign_in` öncesinde POST ile gönderilen ve CSRF anahtarı taşıyan bir form kullan. Düz bir bağlantıya başka bir siteden de gidilebilir, böylece biri kendi Google hesabını senin kullanıcına bağlayabilir.
 
 ## Hata olursa
 
-Hata bir değerdir: `OidcError`. Kayıtların için bir `message`, bir `kind` ve servis verdiyse onun kendi `code` değeri ("access_denied") vardır:
+Hata bir değerdir: `OidcError`. Kayıtların için bir `message` (sayfada gösterme, bazı sözcükleri herhangi birinden gelebilir), bir `kind` ve servis verdiyse onun kendi `code` değeri ("access_denied") vardır:
 
 | `kind` | Ne oldu? | Ne yapmalı? |
 |---|---|---|
@@ -196,7 +198,7 @@ En sık görülenler:
 ```iyi
 OidcClient.google(client_id, secret, redirect_uri, domain: nil, prompt: nil)
 OidcClient.microsoft(client_id, secret, redirect_uri, tenant, prompt: nil)
-OidcClient.new(issuer, client_id, secret, redirect_uri, scope: "openid email profile", domain: nil, prompt: nil, timeout_ms: 10000)
+OidcClient.new(issuer, client_id, secret, redirect_uri, scope: "openid email profile", domain: nil, prompt: nil, timeout_ms: 10000, keep_s: 3600)
 
 send_to_sign_in(env, client) # Nil | OidcError | Cancelled
 signed_in(env, client)       # Identity | OidcError | Cancelled
@@ -206,6 +208,7 @@ client.userinfo(who)         # Hash(String, Any) | OidcError | Cancelled
 - `prompt: "select_account"` her seferinde hesap seçtirir.
 - İstemciyi program açılırken bir kez oluştur. Bütün çekirdekler aynı anda kullanabilir, servisin anahtarlarını bir saat hatırlar.
 - `signed_in` sonrasında oturumun kimliği yenilenir, içindekiler kalır.
+- Her tarayıcıda aynı anda bir giriş bekler: iki sekmeden son açılan geçer.
 
 ### iyi-web olmadan
 

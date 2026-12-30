@@ -1,0 +1,119 @@
+module test/safety_test
+
+import std/text
+import std/time::{Time}
+import std/uri::{Params, URI}
+import client::{Identity, OidcClient, OidcError, OidcKind, Ticket}
+import test/provider::{FakeProvider, with_provider}
+
+def app(fake : FakeProvider) : OidcClient
+  OidcClient.new(fake.url, "app-1", "s3cret", "http://localhost:3000/callback", timeout_ms: 1500)
+end
+
+def go(fake : FakeProvider, client : OidcClient) : Identity | OidcError
+  ticket = client.start
+  return ticket if ticket.is_a?(OidcError)
+  client.finish(ticket.as(Ticket), fake.visit(ticket.as(Ticket).url)).as(Identity | OidcError)
+end
+
+test "1 an address with a user name in it is another host" do
+  assert !OidcClient.safe?("http://localhost:80@evil.example/")
+  assert !OidcClient.safe?("http://127.0.0.1:1@evil.example/token")
+end
+
+test "2 a token of one provider is not sent to another" do
+  with_provider do |one|
+    with_provider do |two|
+      who = go(one, app(one)).as(Identity)
+      other = app(two)
+      other.userinfo(who)
+      assert !two.asked.includes?("/me")
+    end
+  end
+end
+
+test "3 an access token with a line break does not bring the program down" do
+  with_provider do |fake|
+    client = app(fake)
+    who = go(fake, client).as(Identity)
+    bad = Identity.new(who.issuer, who.subject, nil, false, nil, nil, who.claims, "a\r\nX: y")
+    assert client.userinfo(bad).is_a?(OidcError)
+  end
+end
+
+test "4 a nonsense answer is not kept for an hour" do
+  with_provider do |fake|
+    client = app(fake)
+    fake.metadata = %(,"x":1)
+    fake.token_url = "nonsense"
+    assert client.start.is_a?(OidcError)
+    fake.token_url = nil
+    assert client.start.is_a?(Ticket)
+  end
+end
+
+test "5 what the user can write has no line breaks in a message" do
+  with_provider do |fake|
+    client = app(fake)
+    ticket = client.start.as(Ticket)
+    answer = client.finish(ticket, "error=x%0Ay&error_description=a%0D%0A2026+admin+signed+in&state=#{ticket.state}").as(OidcError)
+    assert !answer.message.includes?("\n") && !answer.message.includes?("\r")
+    assert !(answer.code || "").includes?("\n")
+  end
+end
+
+test "6 printing somebody does not print the access token" do
+  with_provider do |fake|
+    client = app(fake)
+    who = go(fake, client).as(Identity)
+    assert !who.inspect.includes?("at-1") && !who.to_s.includes?("at-1")
+    ticket = client.start.as(Ticket)
+    assert !ticket.inspect.includes?(ticket.verifier) && !ticket.to_s.includes?(ticket.verifier)
+  end
+end
+
+test "7 an endpoint that cannot be asked is an error, not the end of the program" do
+  with_provider do |fake|
+    fake.token_url = "http://127.0.0.1:#{fake.port}/to ken"
+    assert go(fake, app(fake)).is_a?(OidcError)
+  end
+  with_provider do |fake|
+    fake.token_url = "https://"
+    assert go(fake, app(fake)).is_a?(OidcError)
+  end
+end
+
+test "8 a no from another provider is not taken for this one's" do
+  with_provider do |fake|
+    client = app(fake)
+    ticket = client.start.as(Ticket)
+    answer = client.finish(ticket, "error=access_denied&iss=https%3A%2F%2Fevil.example&state=#{ticket.state}").as(OidcError)
+    assert answer.kind == OidcKind::Mismatch
+  end
+end
+
+test "9 the same thing said twice" do
+  with_provider do |fake|
+    client = app(fake)
+    ticket = client.start.as(Ticket)
+    assert client.finish(ticket, "#{fake.visit(ticket.url)}&code=other").is_a?(OidcError)
+    assert client.finish(ticket, "#{fake.visit(ticket.url)}&state=other").is_a?(OidcError)
+  end
+end
+
+test "10 while the provider is away nobody waits, and what is known does" do
+  with_provider do |fake|
+    client = OidcClient.new(fake.url, "app-1", "s3cret", "http://localhost:3000/callback", keep_s: 0)
+    assert go(fake, client).is_a?(Identity)
+    fake.keys_down = true
+    3.times { assert go(fake, client).is_a?(Identity) }
+    # Once while it was there, and once in vain.
+    assert fake.asked.count { |path| path == "/keys" } == 2
+  end
+end
+
+test "11 an https:// provider is not left for http://" do
+  assert OidcClient.safe?("https://accounts.google.com")
+  {"https://a@b.example/", "https://b.example/#x", "https://b.example/a b", "https://b.example\\@c.example/", "https:///x", "HTTPS://", "javascript:alert(1)", "http://localhost.evil.example/"}.each { |url| assert !OidcClient.safe?(url) }
+  {"http://localhost", "http://localhost:3000/x?y=z", "http://[::1]:80/", "https://b.example:8443/realms/main"}.each { |url| assert OidcClient.safe?(url) }
+end
