@@ -4,7 +4,7 @@
 
 [iyi](https://iyi.dev) ve [iyi-web](https://github.com/sdogruyol/iyi-web) için Google, Microsoft ya da OpenID Connect konuşan başka bir servisle (Keycloak, Okta, Auth0...) giriş.
 
-> **Deneysel.** Kodu henüz başka kimse incelemedi, gerçek Google ve Microsoft hesaplarıyla henüz denenmedi.
+> **Deneysel.** Gerçek bir Google hesabıyla denendi, Microsoft ile henüz denenmedi. Kodu henüz başka kimse incelemedi.
 
 ```sh
 iyi get github.com/cangnss/iyi-oidc --as oidc

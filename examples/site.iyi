@@ -2,6 +2,9 @@
 #
 #     GOOGLE_ID=... GOOGLE_SECRET=... iyi run examples/site.iyi
 #
+# It is at http://localhost:3000, or with PORT=3002 somewhere else; the provider
+# has to know that address with /callback behind it.
+#
 # With ISSUER it is another provider: ISSUER=https://keycloak.example/realms/main
 module examples/site
 
@@ -16,7 +19,8 @@ def setting(name : String) : String
   Program.env(name) || raise "#{name} is not set"
 end
 
-PROVIDER = OidcClient.new(Program.env("ISSUER") || "https://accounts.google.com", setting("GOOGLE_ID"), setting("GOOGLE_SECRET"), "http://localhost:3000/callback")
+PORT     = (Program.env("PORT") || "3000").to_i
+PROVIDER = OidcClient.new(Program.env("ISSUER") || "https://accounts.google.com", setting("GOOGLE_ID"), setting("GOOGLE_SECRET"), "http://localhost:#{PORT}/callback")
 
 use SessionHandler.new(Program.env("SESSION_SECRET") || random_hex(32))
 
@@ -44,4 +48,6 @@ get "/callback" do |env|
   end
 end
 
+# Only for this computer. iyi-web reads PORT itself.
+host "127.0.0.1"
 run

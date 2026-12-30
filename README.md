@@ -4,7 +4,7 @@
 
 Sign in with Google, Microsoft, or any other provider that speaks OpenID Connect (Keycloak, Okta, Auth0...), for [iyi](https://iyi.dev) and [iyi-web](https://github.com/sdogruyol/iyi-web).
 
-> **Experimental.** Not yet reviewed by anyone else, and not yet tried with real Google and Microsoft accounts.
+> **Experimental.** Tried with a real Google account; not yet with a Microsoft one. Not yet reviewed by anyone else.
 
 ```sh
 iyi get github.com/cangnss/iyi-oidc --as oidc
