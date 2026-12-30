@@ -6,21 +6,69 @@ Sign in with Google, Microsoft, or any other provider that speaks OpenID Connect
 
 > **Experimental.** Tried with a real Google account; not yet with a Microsoft one. Not yet reviewed by anyone else.
 
+- [How it works](#how-it-works)
+- [Step by step: Google](#step-by-step-google)
+- [Microsoft and others](#microsoft-and-others)
+- [Who signed in](#who-signed-in)
+- [Letting in only those you know](#letting-in-only-those-you-know)
+- [When it fails](#when-it-fails)
+- [Going live](#going-live)
+- [Reference](#reference)
+
+## How it works
+
+```
+browser ── /auth/google ──> your site ──> Google's sign-in page
+browser <── back to /auth/google/callback with a code ── Google
+your site ── code + secret ──> Google ── signed id_token ──> your site
+```
+
+Your site never sees the password. It gets a short statement of who the user is, signed by the provider, and this package checks it.
+
+## Step by step: Google
+
+### 1. Tell Google about your site
+
+In the [Google Cloud Console](https://console.cloud.google.com/auth/clients), create an OAuth client of the type **Web application**. Under **Authorized redirect URIs** add the address the browser comes back to:
+
+```
+http://localhost:3000/auth/google/callback
+```
+
+It has to be the same to the letter as the one in your program. You get a client ID and a client secret. While the app is in testing, add the accounts that may sign in under **Audience → Test users**.
+
+### 2. Add the packages
+
 ```sh
+iyi init main    # only in a new, empty folder
+iyi get github.com/sdogruyol/iyi-web --as web
 iyi get github.com/cangnss/iyi-oidc --as oidc
 ```
 
-## With iyi-web
+### 3. Write two routes
+
+One sends the browser to Google, the other takes what it comes back with. This is a whole site, `main.iyi`:
 
 ```iyi
+module main
+
 import web/iyi_web/dsl::*
 import web/iyi_web/session::{SessionHandler, session}
 import oidc/client::{Identity, OidcClient, OidcError}
 import oidc/iyi_web::{send_to_sign_in, signed_in}
 
-GOOGLE = OidcClient.google(Program.env("GOOGLE_ID") || "", Program.env("GOOGLE_SECRET") || "", "https://example.com/auth/google/callback")
+def setting(name : String) : String
+  Program.env(name) || raise "#{name} is not set"
+end
 
-use SessionHandler.new(Program.env("SESSION_SECRET") || raise("SESSION_SECRET is not set"), secure: true)
+SITE   = setting("SITE_URL") # https://example.com, or http://localhost:3000
+GOOGLE = OidcClient.google(setting("GOOGLE_ID"), setting("GOOGLE_SECRET"), "#{SITE}/auth/google/callback")
+
+use SessionHandler.new(setting("SESSION_SECRET"), secure: SITE.starts_with?("https://"))
+
+get "/" do |env|
+  session(env)["user"]? ? "Signed in" : env.html("<a href=\"/auth/google\">Sign in with Google</a>")
+end
 
 get "/auth/google" do |env|
   failed = send_to_sign_in(env, GOOGLE)
@@ -34,55 +82,150 @@ get "/auth/google/callback" do |env|
     session(env)["user"] = "#{who.issuer} #{who.subject}"
     env.redirect("/", 303)
   in OidcError
+    puts who.message
     env.halt(401, "Not signed in")
   in Cancelled
     env.halt(503)
   end
 end
+
+post "/sign-out" do |env|
+  session(env).clear
+  env.redirect("/", 303)
+end
+
+run
 ```
 
-`examples/site.iyi` is a whole site. The client is safe to share between cores: make one when the program starts.
+### 4. Run it
 
-## Providers
+```sh
+SITE_URL=http://localhost:3000 SESSION_SECRET=$(openssl rand -hex 32) \
+GOOGLE_ID=... GOOGLE_SECRET=... iyi run main.iyi
+```
+
+Open http://localhost:3000, and not http://127.0.0.1:3000: the browser keeps their cookies apart.
+
+Keep the secret out of git and out of the program: read it from the environment, as above.
+
+## Microsoft and others
+
+A second provider is a second client and two more routes like the first:
 
 ```iyi
-OidcClient.google(id, secret, callback)
-OidcClient.google(id, secret, callback, domain: "company.com")        # only that Google Workspace
-OidcClient.microsoft(id, secret, callback, tenant: "company.com")     # only that company
-OidcClient.microsoft(id, secret, callback, tenant: "common")          # everybody
-OidcClient.new("https://keycloak.example/realms/main", id, secret, callback)
+MICROSOFT = OidcClient.microsoft(setting("MICROSOFT_ID"), setting("MICROSOFT_SECRET"), "#{SITE}/auth/microsoft/callback", tenant: "company.com")
 ```
 
-The callback has to be registered with the provider exactly as written here. It is https://, or http:// on localhost.
+At Microsoft, in the [Entra admin center](https://entra.microsoft.com), create an app registration, add the callback as a redirect URI of the type **Web**, and make a client secret. The client ID is the **Application (client) ID**, and the secret is its **Value**, not its ID.
 
-## Who is it?
+| `tenant` | Who may sign in |
+|---|---|
+| `"company.com"`, or the tenant's id | Only that company. Take this one if you can |
+| `"organizations"` | Everybody with a work or school account |
+| `"consumers"` | Everybody with a personal account |
+| `"common"` | Everybody |
+
+Any other provider is named by its issuer, the address that `/.well-known/openid-configuration` comes after:
+
+```iyi
+KEYCLOAK = OidcClient.new("https://keycloak.example/realms/main", setting("KEYCLOAK_ID"), setting("KEYCLOAK_SECRET"), "#{SITE}/auth/keycloak/callback")
+```
+
+Where everything else is, and with which keys it signs, the package asks the provider itself.
+
+## Who signed in
+
+`signed_in` answers an `Identity`:
 
 | | |
 |---|---|
-| `issuer`, `subject` | Together, the user. Keep these two in your database |
+| `issuer`, `subject` | Together, the user. The same for ever, whatever else changes |
 | `email`, `email_verified` | The address, and whether the provider vouches for it |
 | `name`, `picture` | If the provider tells |
-| `claims` | Everything it said |
+| `claims` | Everything it said: `who.claims["locale"]?` |
 
-**Do not match accounts by an address that is not verified.** Anybody can open a Microsoft tenant and write your address into it. Microsoft does not vouch for addresses, so `email_verified` is false there.
+**Keep `issuer` and `subject` in your database** and find the user by the two. An address can change, or be given to somebody else.
 
-`client.userinfo(who)` asks the provider for more, where the token is short of it.
+Some providers put only `subject` in the token. Ask for the rest:
 
-## What is checked
+```iyi
+more = KEYCLOAK.userinfo(who) # Hash(String, Any) | OidcError | Cancelled
+```
+
+## Letting in only those you know
+
+Signing in says who somebody is, not that they may come in: everybody has a Google account.
+
+- **One company:** `OidcClient.google(id, secret, callback, domain: "company.com")` takes only the accounts of that Google Workspace, and `tenant: "company.com"` does the same at Microsoft.
+- **People you have added:** at the first sign-in, look for a user of yours with `who.email`, *only if* `who.email_verified` is true, and store `issuer` and `subject` with it. From then on find them by those.
+
+**Never match by an address that is not verified.** Anybody can open a Microsoft tenant and write your address into it. Microsoft does not vouch for addresses, so `email_verified` is false there.
+
+## When it fails
+
+An error is a value, `OidcError`, with a `message` for your log, a `kind`, and the provider's own `code` where it gave one ("access_denied"):
+
+| `kind` | What happened | What to do |
+|---|---|---|
+| `Refused` | The user said no, or is not of the `domain` | Back to the sign-in page |
+| `Mismatch` | Too late, used twice, or begun in another browser | Let them begin again |
+| `Provider` | The provider is away, or refused the code | Try again later; see the message |
+| `Token` | What it said about the user does not hold | Look at the message: often the clock |
+| `Setup` | The issuer or the provider's own settings are wrong | Mend the settings |
+
+What is seen most often:
+
+| | |
+|---|---|
+| `redirect_uri_mismatch` at Google | The callback is not in the list, or differs: `http`/`https`, the port, a `/` at the end. A change takes a few minutes |
+| `access_denied` at Google | The app is in testing and the account is not among the test users |
+| `invalid_client` | The ID or the secret is wrong, or they are of two different clients |
+| "no sign-in was begun in this browser" | The cookie did not come back: another host name (`localhost` and `127.0.0.1`), `secure: true` without HTTPS, `same_site: "Strict"`, or a new `SESSION_SECRET` |
+| "is the clock right?" | The server's clock is more than a minute off |
+
+## Going live
+
+- HTTPS, and `SITE_URL=https://...`. The callback must be https://; http:// is taken only for localhost.
+- A `SESSION_SECRET` that stays: a new one signs everybody out.
+- Add the new callback at the provider, and at Google publish the app under **Audience**, or only test users get in.
+- Another client for the live site than for your own computer.
+- Behind a proxy nothing changes: the callback is the address you wrote, not one worked out from the request.
+
+## Reference
+
+```iyi
+OidcClient.google(client_id, secret, redirect_uri, domain: nil, prompt: nil)
+OidcClient.microsoft(client_id, secret, redirect_uri, tenant, prompt: nil)
+OidcClient.new(issuer, client_id, secret, redirect_uri, scope: "openid email profile", domain: nil, prompt: nil, timeout_ms: 10000)
+
+send_to_sign_in(env, client) # Nil | OidcError | Cancelled
+signed_in(env, client)       # Identity | OidcError | Cancelled
+client.userinfo(who)         # Hash(String, Any) | OidcError | Cancelled
+```
+
+- `prompt: "select_account"` lets the user choose the account each time.
+- Make a client once, when the program starts. All cores may use it at once, and it remembers the provider's keys for an hour.
+- After `signed_in` the session has a new id, and what was in it is still there.
+
+### Without iyi-web
+
+`client.iyi` knows no web framework:
+
+```iyi
+ticket = client.start! # send the browser to ticket.url
+who = client.finish(ticket, "code=...&state=...")!
+```
+
+Keep the ticket where only that browser has it and nobody can read it, and forget it before `finish`: it is good for one time.
+
+### What is checked
 
 - `state`, `nonce` and PKCE (S256), new for each sign-in, good for one time and ten minutes
 - the signature, with the provider's published keys: RS, PS and ES, 256 to 512. Never `none`, never a shared secret, no RSA key under 2048 bits
 - `iss`, `aud`, `azp`, `exp`, `iat`, `nbf`, with a minute for clocks that differ
 - the provider's name in its answer (RFC 9207), where it gives one
-- the session gets a new id after signing in
 
-Errors are values: `OidcError` with a `kind` (`Setup`, `Provider`, `Refused`, `Mismatch`, `Token`), a `message` for your log, and the provider's own `code`.
-
-## Without iyi-web
-
-`client.iyi` knows no web framework. `start` gives a ticket with the `url` to go to; `finish` takes the ticket and the query that came back. Keep the ticket where only that browser has it and nobody can read it, and use it once.
-
-## Not here
+### Not here
 
 - Providers with OAuth 2.0 alone, such as GitHub: they give no id_token
 - Refresh tokens, signing out at the provider, encrypted tokens, clients without a secret (mobile apps)
