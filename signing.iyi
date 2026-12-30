@@ -1,0 +1,124 @@
+# Reading an id_token (a JWS in its compact form, RFC 7515) and checking its
+# signature with the keys a provider publishes (JWK, RFC 7517).
+module signing
+
+import std/base64::{Base64, Base64Error}
+import std/ecdsa::{EcdsaCurve, EcdsaHash, EcdsaPublicKey}
+import std/json::{Any, JSON}
+import std/rsa::{RsaHash, RsaPublicKey}
+import std/text
+
+# How a provider may sign: never "none", nor with a shared secret.
+pub def allowed?(algorithm : String) : Bool
+  %w(RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES384 ES512).includes?(algorithm)
+end
+
+# A token as it was read; nothing in it is checked yet.
+pub struct Read
+  getter header : Hash(String, Any)
+  getter claims : Hash(String, Any)
+  # What is signed, and the signature.
+  getter signed : String
+  getter signature : Array(UInt8)
+
+  def initialize(@header : Hash(String, Any), @claims : Hash(String, Any), @signed : String, @signature : Array(UInt8))
+  end
+end
+
+# Nil for what is no such token, and for one with a "crit" in its header,
+# which says that there is something in it to be understood that is not here.
+pub def read(token : String) : Read?
+  parts = token.split('.')
+  return nil if parts.size != 3
+  header = object(parts[0])
+  claims = object(parts[1])
+  signature = bytes(parts[2])
+  return nil if header.nil? || claims.nil? || signature.nil? || header.has_key?("crit")
+  Read.new(header, claims, "#{parts[0]}.#{parts[1]}", signature)
+end
+
+# Whether *jwk* is a key for signatures of *algorithm*.
+pub def key_for?(jwk : Any, algorithm : String) : Bool
+  use = text(jwk, "use")
+  named = text(jwk, "alg")
+  return false if (use && use != "sig") || (named && named != algorithm)
+  text(jwk, "kty") == (algorithm.starts_with?("ES") ? "EC" : "RSA")
+end
+
+# Whether *jwk* made the signature of *token*. Anything wrong with the key is
+# a no.
+pub def signed_by?(token : Read, jwk : Any, algorithm : String) : Bool
+  return false unless allowed?(algorithm) && key_for?(jwk, algorithm)
+  return signed_by_curve?(token, jwk, algorithm) if algorithm.starts_with?("ES")
+  modulus = part(jwk, "n")
+  exponent = part(jwk, "e")
+  return false if modulus.nil? || exponent.nil?
+  key = RsaPublicKey.new(modulus, exponent)
+  # RFC 7518, 3.3.
+  return false if !key.is_a?(RsaPublicKey) || key.bits < 2048
+  hash = algorithm.ends_with?("256") ? RsaHash::SHA256 : algorithm.ends_with?("384") ? RsaHash::SHA384 : RsaHash::SHA512
+  algorithm.starts_with?("PS") ? key.verify_pss(hash, token.signed, token.signature) : key.verify_pkcs1v15(hash, token.signed, token.signature)
+end
+
+def signed_by_curve?(token : Read, jwk : Any, algorithm : String) : Bool
+  name, curve, hash, size = case algorithm
+                            when "ES256" then {"P-256", EcdsaCurve::P256, EcdsaHash::SHA256, 32}
+                            when "ES384" then {"P-384", EcdsaCurve::P384, EcdsaHash::SHA384, 48}
+                            else              {"P-521", EcdsaCurve::P521, EcdsaHash::SHA512, 66}
+                            end
+  x = part(jwk, "x")
+  y = part(jwk, "y")
+  return false if text(jwk, "crv") != name || x.nil? || y.nil? || x.size != size || y.size != size || token.signature.size != size * 2
+  key = EcdsaPublicKey.from_point(curve, [4_u8] + x + y)
+  return false unless key.is_a?(EcdsaPublicKey)
+  # A token has the two numbers side by side, `verify` wants them in DER.
+  numbers = number(token.signature.first(size)) + number(token.signature.skip(size))
+  head = numbers.size < 128 ? [0x30_u8, numbers.size.to_u8] : [0x30_u8, 0x81_u8, numbers.size.to_u8]
+  key.verify(hash, token.signed, head + numbers)
+end
+
+# A DER INTEGER: no zeros in front but the one that keeps it from being
+# negative.
+def number(value : Array(UInt8)) : Array(UInt8)
+  at = 0
+  while at < value.size - 1 && value[at] == 0_u8
+    at += 1
+  end
+  rest = value.skip(at)
+  rest = [0_u8] + rest if rest[0] >= 128_u8
+  [0x02_u8, rest.size.to_u8] + rest
+end
+
+def text(jwk : Any, name : String) : String?
+  found = jwk[name]?
+  found.nil? ? nil : found.as_s?
+end
+
+def part(jwk : Any, name : String) : Array(UInt8)?
+  found = text(jwk, name)
+  found.nil? || found == "" ? nil : bytes(found)
+end
+
+def object(coded : String) : Hash(String, Any)?
+  plain = decoded(coded)
+  parsed = plain.nil? ? nil : JSON.parse?(plain)
+  parsed.nil? ? nil : parsed.as_h?
+end
+
+def bytes(coded : String) : Array(UInt8)?
+  plain = decoded(coded)
+  plain.nil? ? nil : plain.bytes
+end
+
+# base64url without its padding, and nothing else in it.
+def decoded(coded : String) : String?
+  return nil if coded.bytes.any? { |byte| !(byte.unsafe_chr.ascii_alphanumeric? || byte == 45_u8 || byte == 95_u8) } || coded.bytesize % 4 == 1
+  padded = coded.gsub("-", "+").gsub("_", "/") + "=" * ((4 - coded.bytesize % 4) % 4)
+  found = Base64.decode?(padded)
+  found.is_a?(Base64Error) ? nil : found
+end
+
+# *data* in base64url without padding.
+pub def coded(data : Array(UInt8)) : String
+  Base64.encode_secret(data).gsub("+", "-").gsub("/", "_").gsub("=", "")
+end

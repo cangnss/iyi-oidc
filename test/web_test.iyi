@@ -1,0 +1,91 @@
+# The two routes in an iyi-web application, with a browser that keeps cookies.
+module test/web_test
+
+import std/text
+import web/iyi_web/context::{Context}
+import web/iyi_web/handler::{Handler, chain}
+import web/iyi_web/harness::*
+import web/iyi_web/router::{Router, RouteHandler}
+import web/iyi_web/session::{SessionHandler, session}
+import client::{Identity, OidcClient, OidcError}
+import iyi_web::{send_to_sign_in, signed_in}
+import test/provider::{FakeProvider, with_provider}
+
+def site(client : OidcClient) : Handler
+  router = Router.new
+  router.get "/sign-in" do |env|
+    session(env)["basket"] = "apples"
+    failed = send_to_sign_in(env, client)
+    failed.is_a?(OidcError) ? env.halt(503, failed.message) : nil
+  end
+  router.get "/callback" do |env|
+    who = signed_in(env, client)
+    case who
+    in Identity
+      session(env)["user"] = who.subject
+      "hello #{who.name}, #{session(env)["basket"]?}"
+    in OidcError then env.halt(401, "#{who.kind}")
+    in Cancelled then env.halt(503)
+    end
+  end
+  router.get("/me") { |env| session(env)["user"]? || "nobody" }
+  chain([SessionHandler.new("a secret for the tests, 32 bytes or more"), RouteHandler.new(router)])
+end
+
+class Browser
+  @cookie : String = ""
+
+  def initialize(@site : Handler)
+  end
+
+  def get(path : String, query : String = "") : Context
+    request = http_request("GET", path, query)
+    request.headers["Cookie"] = @cookie if @cookie != ""
+    seen = dispatch(@site, request)
+    seen.response.headers.each { |name, value| @cookie = value.split(";")[0] if name.downcase == "set-cookie" }
+    seen
+  end
+
+  def cookie : String
+    @cookie
+  end
+end
+
+test "in at the door, and the session goes on" do
+  with_provider do |fake|
+    door = site(OidcClient.new(fake.url, "app-1", "secret", "http://localhost:3000/callback"))
+    ada = Browser.new(door)
+    away = ada.get("/sign-in").response
+    assert away.status_code == 302
+    assert away.headers["Cache-Control"] == "no-store"
+    back = fake.visit(away.headers["Location"])
+    # Nothing of the ticket can be read in the cookie.
+    assert !ada.cookie.includes?(back.split("state=")[1])
+    eve = Browser.new(door)
+    # Somebody else's browser cannot end it, and does not end it for Ada.
+    assert eve.get("/callback", back).response.status_code == 401
+    seen = ada.get("/callback", back).response
+    assert seen.status_code == 200
+    assert seen.body == "hello Ada Şahin, apples"
+    assert ada.get("/me").response.body == "user-1"
+    # Good for one time.
+    assert ada.get("/callback", back).response.status_code == 401
+    assert ada.get("/me").response.body == "user-1"
+    assert eve.get("/me").response.body == "nobody"
+  end
+end
+
+test "a wrong answer ends the sign-in too" do
+  with_provider do |fake|
+    ada = Browser.new(site(OidcClient.new(fake.url, "app-1", "secret", "http://localhost:3000/callback")))
+    back = fake.visit(ada.get("/sign-in").response.headers["Location"])
+    assert ada.get("/callback", "code=x&state=wrong").response.status_code == 401
+    assert ada.get("/callback", back).response.status_code == 401
+    assert ada.get("/me").response.body == "nobody"
+  end
+end
+
+test "a provider that is away is an error the route can answer" do
+  ada = Browser.new(site(OidcClient.new("http://127.0.0.1:1", "app-1", "secret", "http://localhost:3000/callback")))
+  assert ada.get("/sign-in").response.status_code == 503
+end

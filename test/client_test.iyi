@@ -1,0 +1,270 @@
+module test/client_test
+
+import std/json::{JSON}
+import std/text
+import std/time::{Time}
+import std/uri::{Params, URI}
+import client::{Identity, OidcClient, OidcError, OidcKind, Ticket, issued_by?}
+import test/provider::{FakeProvider, with_provider}
+
+def app(fake : FakeProvider, domain : String? = nil) : OidcClient
+  OidcClient.new(fake.url, "app-1", "s3cret&+ü", "http://localhost:3000/callback", domain: domain, timeout_ms: 2000)
+end
+
+# A whole sign-in.
+def go(fake : FakeProvider, client : OidcClient) : Identity | OidcError
+  ticket = client.start
+  return ticket if ticket.is_a?(OidcError)
+  client.finish(ticket.as(Ticket), fake.visit(ticket.as(Ticket).url)).as(Identity | OidcError)
+end
+
+def refused(answer, kind : OidcKind, words : String) : Bool
+  return false unless answer.is_a?(OidcError)
+  puts "#{answer.kind}: #{answer.message}" unless answer.kind == kind && answer.message.includes?(words)
+  answer.kind == kind && answer.message.includes?(words)
+end
+
+test "somebody signs in" do
+  with_provider do |fake|
+    client = app(fake)
+    ticket = client.start.as(Ticket)
+    query = URI.parse(ticket.url).as(URI).query_params
+    assert ticket.url.starts_with?("#{fake.url}/authorize?")
+    assert query["response_type"] == "code"
+    assert query["client_id"] == "app-1"
+    assert query["redirect_uri"] == "http://localhost:3000/callback"
+    assert query["scope"] == "openid email profile"
+    assert query["code_challenge_method"] == "S256"
+    assert query["code_challenge"].size == 43
+    assert query["code_challenge"] != ticket.verifier
+    assert !ticket.url.includes?(ticket.verifier)
+    who = client.finish(ticket, fake.visit(ticket.url)).as(Identity)
+    assert who.issuer == fake.url
+    assert who.subject == "user-1"
+    assert who.email == "ada@example.com"
+    assert who.email_verified
+    assert who.name == "Ada Şahin"
+    assert fake.form["code"] == "code-1"
+    assert fake.form["code_verifier"] == ticket.verifier
+    assert fake.form["redirect_uri"] == "http://localhost:3000/callback"
+    more = client.userinfo(who)
+    assert more.is_a?(Hash) && more["department"].as_s == "Üretim"
+  end
+end
+
+test "no two tickets are alike" do
+  with_provider do |fake|
+    client = app(fake)
+    a = client.start.as(Ticket)
+    b = client.start.as(Ticket)
+    assert [a.state, a.nonce, a.verifier, b.state, b.nonce, b.verifier].uniq.size == 6
+    assert a.state.size == 43
+    # The provider was asked about itself once.
+    assert fake.asked == ["/.well-known/openid-configuration"]
+  end
+end
+
+test "the secret goes the way the provider takes it" do
+  with_provider do |fake|
+    assert go(fake, app(fake)).is_a?(Identity)
+    # Basic, with what is special in it written as a form would (RFC 6749, 2.3.1).
+    assert fake.authorization == "Basic YXBwLTE6czNjcmV0JTI2JTJCJUMzJUJD"
+    assert fake.form["client_secret"]?.nil?
+  end
+  with_provider do |fake|
+    fake.metadata = %(,"token_endpoint_auth_methods_supported":["client_secret_post","client_secret_basic"])
+    assert go(fake, app(fake)).is_a?(Identity)
+    assert fake.authorization.nil?
+    assert fake.form["client_secret"] == "s3cret&+ü"
+  end
+end
+
+test "an answer to another sign-in is refused before anybody is asked" do
+  with_provider do |fake|
+    client = app(fake)
+    ticket = client.start.as(Ticket)
+    good = fake.visit(ticket.url)
+    ["", "code=x", "code=x&state=", "code=x&state=other", "state=#{ticket.state}x&code=x", "error=access_denied&state=other"].each do |query|
+      assert refused(client.finish(ticket, query), OidcKind::Mismatch, "another sign-in")
+    end
+    late = Ticket.new(ticket.url, ticket.state, ticket.nonce, ticket.verifier, ticket.begun_at - 601)
+    assert refused(client.finish(late, good), OidcKind::Mismatch, "too long")
+    assert refused(client.finish(ticket, "state=#{ticket.state}"), OidcKind::Mismatch, "no code")
+    assert !fake.asked.includes?("/token")
+  end
+end
+
+test "the user says no" do
+  with_provider do |fake|
+    client = app(fake)
+    ticket = client.start.as(Ticket)
+    answer = client.finish(ticket, "error=access_denied&error_description=Not+today&state=#{ticket.state}")
+    assert refused(answer, OidcKind::Refused, "Not today")
+    assert answer.as(OidcError).code == "access_denied"
+  end
+end
+
+test "a token that is wrong in any way lets nobody in" do
+  {
+    {"iss", %("https://evil.example"), "it is from"},
+    {"iss", "", "it is from"},
+    {"sub", "", "names no user"},
+    {"sub", %(""), "names no user"},
+    {"aud", %("app-2"), "another application"},
+    {"aud", "", "another application"},
+    {"aud", %(["app-2","app-3"]), "another application"},
+    {"aud", %(["app-1","app-2"]), "another application"},
+    {"azp", %("app-2"), "another application"},
+    {"exp", "1000", "expired"},
+    {"exp", "", "when it ends"},
+    {"exp", %("soon"), "when it ends"},
+    {"exp", "1e300", "when it ends"},
+    {"iat", "", "when it was made"},
+    {"iat", "9999999999", "future"},
+    {"nbf", "9999999999", "not valid yet"},
+    {"nonce", %("other"), "another sign-in"},
+    {"nonce", "", "another sign-in"},
+  }.each do |name, value, words|
+    with_provider do |fake|
+      fake.claims[name] = value
+      assert refused(go(fake, app(fake)), OidcKind::Token, words)
+    end
+  end
+end
+
+test "what is allowed in a token" do
+  now = Time.utc.to_unix
+  [{"aud", %(["app-1"])}, {"azp", %("app-1")}, {"exp", (now - 30).to_s}, {"iat", (now + 30).to_s}, {"nbf", (now + 30).to_s}].each do |name, value|
+    with_provider do |fake|
+      fake.claims[name] = value
+      assert go(fake, app(fake)).is_a?(Identity)
+    end
+  end
+end
+
+test "a token that nobody signed, or somebody else did" do
+  [%({"alg":"none"}), %({"alg":"HS256","kid":"one"}), %({"kid":"one"}), %({"alg":"RS256","kid":"one","crit":["x"]}), %({"alg":"RS512","kid":"one"}), %({"alg":"ES256","kid":"one"})].each do |header|
+    with_provider do |fake|
+      fake.header = header
+      assert refused(go(fake, app(fake)), OidcKind::Token, "not good")
+    end
+  end
+  with_provider do |fake|
+    # Signed with a key of its own, under the name of the provider's.
+    fake.second = true
+    fake.header = %({"alg":"RS256","kid":"one"})
+    assert refused(go(fake, app(fake)), OidcKind::Token, "signature")
+  end
+  with_provider do |fake|
+    fake.second = true
+    fake.header = %({"alg":"RS256"})
+    assert refused(go(fake, app(fake)), OidcKind::Token, "signature")
+  end
+end
+
+test "the provider changes its key" do
+  with_provider do |fake|
+    client = app(fake)
+    assert go(fake, client).is_a?(Identity)
+    assert go(fake, client).is_a?(Identity)
+    assert fake.asked.count { |path| path == "/keys" } == 1
+    fake.second = true
+    fake.publishes_second = true
+    # Just asked: not again yet, or anybody could make us ask all day.
+    assert refused(go(fake, client), OidcKind::Token, "no key")
+    assert go(fake, app(fake)).is_a?(Identity)
+  end
+end
+
+test "an address is only verified when the provider says so" do
+  {"false", "", %("false"), "null", "1"}.each do |said|
+    with_provider do |fake|
+      fake.claims["email_verified"] = said
+      assert !go(fake, app(fake)).as(Identity).email_verified
+    end
+  end
+end
+
+test "only the accounts of one company" do
+  with_provider do |fake|
+    assert refused(go(fake, app(fake, "firma.com")), OidcKind::Refused, "firma.com")
+    fake.claims["hd"] = %("firma.com")
+    assert go(fake, app(fake, "firma.com")).is_a?(Identity)
+    fake.claims["hd"] = %("firma.com.evil.example")
+    assert refused(go(fake, app(fake, "firma.com")), OidcKind::Refused, "firma.com")
+  end
+end
+
+test "a provider that calls itself something else, or sends us somewhere unsafe" do
+  with_provider do |fake|
+    fake.issuer = "https://accounts.google.com"
+    assert refused(app(fake).start, OidcKind::Setup, "calls itself")
+  end
+  with_provider do |fake|
+    fake.token_url = "http://evil.example/token"
+    assert refused(app(fake).start, OidcKind::Setup, "safely")
+  end
+end
+
+test "the answer says which provider it is from" do
+  with_provider do |fake|
+    fake.metadata = %(,"authorization_response_iss_parameter_supported":true)
+    client = app(fake)
+    ticket = client.start.as(Ticket)
+    back = fake.visit(ticket.url)
+    assert refused(client.finish(ticket, back), OidcKind::Mismatch, "another provider")
+    assert refused(client.finish(ticket, "#{back}&iss=https%3A%2F%2Fevil.example"), OidcKind::Mismatch, "another provider")
+    assert client.finish(ticket, "#{back}&iss=#{URI.encode_www_form(fake.url)}").is_a?(Identity)
+  end
+end
+
+test "the provider is away, or talks nonsense" do
+  with_provider do |fake|
+    fake.token_status = 400
+    fake.token_answer = %({"error":"invalid_grant","error_description":"used already"})
+    answer = go(fake, app(fake))
+    assert refused(answer, OidcKind::Provider, "used already")
+    assert answer.as(OidcError).code == "invalid_grant"
+    fake.token_status = 200
+    ["", "[]", "<html>", "null"].each do |body|
+      fake.token_answer = body
+      assert refused(go(fake, app(fake)), OidcKind::Provider, "not JSON")
+    end
+    fake.token_answer = "{}"
+    assert refused(go(fake, app(fake)), OidcKind::Provider, "no id_token")
+    fake.token_answer = nil
+    # The secret is not carried on to wherever it points.
+    fake.token_status = 307
+    assert refused(go(fake, app(fake)), OidcKind::Provider, "307")
+    fake.token_status = 200
+    fake.keys_down = true
+    assert refused(go(fake, app(fake)), OidcKind::Provider, "500")
+  end
+  gone = OidcClient.new("http://127.0.0.1:1", "app-1", "s", "http://localhost:3000/callback", timeout_ms: 2000)
+  assert refused(gone.start, OidcKind::Provider, "cannot be reached")
+end
+
+test "settings that cannot be safe stop the program" do
+  {"http://example.com", "ftp://example.com", "https://", "http://localhost.evil.example"}.each { |url| assert !OidcClient.safe?(url) }
+  {"https://example.com", "http://localhost", "http://localhost:3000/x", "http://127.0.0.1:1"}.each { |url| assert OidcClient.safe?(url) }
+end
+
+test "the secret is not in what is printed" do
+  assert !OidcClient.google("id", "very-secret", "https://example.com/callback").to_s.includes?("very-secret")
+  assert !OidcClient.google("id", "very-secret", "https://example.com/callback").inspect.includes?("very-secret")
+end
+
+test "Microsoft's tenants" do
+  many = "https://login.microsoftonline.com/{tenantid}/v2.0"
+  ours = "9188040d-6c67-4c5b-b112-36a304b66dad"
+  mine = "https://login.microsoftonline.com/#{ours}/v2.0"
+  assert issued_by?(mine, many, ours)
+  assert issued_by?(mine, mine, ours)
+  assert !issued_by?(mine, many, nil)
+  assert !issued_by?(mine, many, "00000000-6c67-4c5b-b112-36a304b66dad")
+  assert !issued_by?("https://evil.example/#{ours}/v2.0", many, ours)
+  assert !issued_by?(many, many, "{tenantid}")
+  assert !issued_by?("https://login.microsoftonline.com/x/../y/v2.0", many, "x/../y")
+  # Another company's, where one was asked for.
+  assert !issued_by?("https://login.microsoftonline.com/00000000-6c67-4c5b-b112-36a304b66dad/v2.0", mine, "00000000-6c67-4c5b-b112-36a304b66dad")
+end

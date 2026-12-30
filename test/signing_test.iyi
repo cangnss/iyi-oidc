@@ -1,0 +1,54 @@
+module test/signing_test
+
+import std/json::{JSON}
+import std/text
+import signing::{allowed?, coded, key_for?, read, signed_by?}
+import test/material::{signed_elsewhere}
+
+test "signatures made by another library, in every way that is allowed" do
+  all = signed_elsewhere
+  assert all.size == 9
+  all.each do |algorithm, jwk, token|
+    parsed = read(token)
+    assert !parsed.nil?
+    next if parsed.nil?
+    assert signed_by?(parsed, JSON.parse(jwk), algorithm)
+    all.each do |other, other_jwk, _|
+      # Any other way of signing, and any other key, is a no.
+      assert !signed_by?(parsed, JSON.parse(jwk), other) if other != algorithm
+      assert !signed_by?(parsed, JSON.parse(other_jwk), algorithm) if other_jwk != jwk
+    end
+  end
+end
+
+test "one letter changed anywhere is a no" do
+  signed_elsewhere.each do |algorithm, jwk, token|
+    header, claims, signature = token.split('.')
+    changed = read("#{header}.#{coded(%({"sub":"eve"}).bytes)}.#{signature}")
+    assert !changed.nil? && !signed_by?(changed, JSON.parse(jwk), algorithm)
+    turned = read("#{header}.#{claims}.#{signature.reverse}")
+    assert turned.nil? || !signed_by?(turned, JSON.parse(jwk), algorithm)
+    short = read("#{header}.#{claims}.")
+    assert !short.nil? && !signed_by?(short, JSON.parse(jwk), algorithm)
+  end
+end
+
+test "none and shared secrets are never allowed" do
+  ["none", "None", "HS256", "HS512", "", "EdDSA", "rs256"].each { |name| assert !allowed?(name) }
+end
+
+test "what is no token is nil" do
+  ["", "a", "a.b", "a.b.c", "..", "e30.e30.e30.e30", "e30=.e30.e30", "e30.e30.e3 0", "WzFd.e30.AA", "eyJjcml0IjpbXX0.e30.AA"].each do |text|
+    assert read(text).nil?
+  end
+  assert !read("e30.e30.AA").nil?
+end
+
+test "a key for encryption, or for another way of signing, is not taken" do
+  assert key_for?(JSON.parse(%({"kty":"RSA"})), "RS256")
+  assert key_for?(JSON.parse(%({"kty":"RSA","use":"sig","alg":"RS256"})), "RS256")
+  assert !key_for?(JSON.parse(%({"kty":"RSA","use":"enc"})), "RS256")
+  assert !key_for?(JSON.parse(%({"kty":"RSA","alg":"PS256"})), "RS256")
+  assert !key_for?(JSON.parse(%({"kty":"RSA"})), "ES256")
+  assert !key_for?(JSON.parse(%({"kty":"oct","k":"AA"})), "RS256")
+end

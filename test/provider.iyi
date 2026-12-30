@@ -1,0 +1,102 @@
+# A provider that answers as it is told, on this computer. Its answers can be
+# made wrong one at a time, which no real one would do.
+module test/provider
+
+import std/http::{Request, Response, Server}
+import std/json::{JSON}
+import std/rsa::{RsaHash, RsaPrivateKey}
+import std/socket::{IyiSocket}
+import std/text
+import std/time::{Time}
+import std/uri::{Params, URI}
+import signing::{coded}
+import test/material::{FIRST, FIRST_N, SECOND, SECOND_N}
+
+pub class FakeProvider
+  getter port : Int32
+  # Changed by the tests.
+  property issuer : String?
+  property token_url : String?
+  property metadata : String = ""
+  property claims : Hash(String, String) = {} of String => String
+  property header : String?
+  property second : Bool = false
+  property publishes_second : Bool = false
+  property token_answer : String?
+  property token_status : Int32 = 200
+  property keys_down : Bool = false
+  # What it was asked.
+  getter asked : Array(String) = [] of String
+  getter form : Params = Params.new
+  getter authorization : String?
+  getter nonce : String = ""
+  @listener : IyiSocket
+
+  def initialize
+    @listener = IyiSocket.listen("127.0.0.1", 0).as(IyiSocket)
+    @port = @listener.local_port.as(Int32)
+  end
+
+  def url : String
+    "http://127.0.0.1:#{@port}"
+  end
+
+  def close : Nil
+    @listener.close
+  end
+
+  def serve : Nil
+    Server.serve(@listener, workers: 1) { |request| answer(request) }
+  end
+
+  # The browser's part: what the provider sends it back with.
+  def visit(link : String, code : String = "code-1") : String
+    query = URI.parse(link).as(URI).query_params
+    @nonce = query["nonce"]
+    "code=#{code}&state=#{query["state"]}"
+  end
+
+  private def answer(request : Request) : Response
+    @asked << request.path
+    json = {"Content-Type" => "application/json"}
+    case request.path
+    when "/.well-known/openid-configuration"
+      Response.new(200, %({"issuer":"#{@issuer || url}","authorization_endpoint":"#{url}/authorize","token_endpoint":"#{@token_url || "#{url}/token"}","jwks_uri":"#{url}/keys","userinfo_endpoint":"#{url}/me"#{@metadata}}), json)
+    when "/keys"
+      return Response.new(500, "away") if @keys_down
+      more = @publishes_second ? %(,{"kty":"RSA","kid":"two","use":"sig","n":"#{SECOND_N}","e":"AQAB"}) : ""
+      Response.new(200, %({"keys":[{"kty":"RSA","kid":"one","use":"sig","alg":"RS256","n":"#{FIRST_N}","e":"AQAB"}#{more}]}), json)
+    when "/token"
+      @form = Params.parse(request.body)
+      @authorization = request.header("Authorization")
+      Response.new(@token_status, @token_answer || %({"access_token":"at-1","token_type":"Bearer","id_token":"#{id_token}"}), json)
+    when "/me"
+      return Response.new(401) if request.header("Authorization") != "Bearer at-1"
+      Response.new(200, %({"sub":"user-1","department":"Üretim"}), json)
+    else
+      Response.new(404)
+    end
+  end
+
+  def id_token : String
+    now = Time.utc.to_unix
+    all = {"iss" => %("#{@issuer || url}"), "sub" => %("user-1"), "aud" => %("app-1"), "exp" => (now + 3600).to_s, "iat" => now.to_s, "nonce" => %("#{@nonce}"),
+           "email" => %("ada@example.com"), "email_verified" => "true", "name" => %("Ada Şahin")}
+    @claims.each { |name, value| all[name] = value }
+    body = all.select { |_, value| value != "" }.map { |name, value| "#{name.inspect}:#{value}" }.join(",")
+    head = @header || %({"alg":"RS256","kid":"#{@second ? "two" : "one"}"})
+    signed = "#{coded(head.bytes)}.#{coded("{#{body}}".bytes)}"
+    key = RsaPrivateKey.from_pem(@second ? SECOND : FIRST).as(RsaPrivateKey)
+    "#{signed}.#{coded(key.sign_pkcs1v15(RsaHash::SHA256, signed).as(Array(UInt8)))}"
+  end
+end
+
+# A provider of its own for the block.
+pub def with_provider(&block : FakeProvider -> Nil) : Nil
+  fake = FakeProvider.new
+  group do |g|
+    g.spawn(unit: :same) { fake.serve }
+    block.call(fake)
+    fake.close
+  end
+end

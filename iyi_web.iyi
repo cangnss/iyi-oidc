@@ -1,0 +1,61 @@
+# Signing in with a provider in an iyi-web application: two routes.
+#
+#     use SessionHandler.new(secret, secure: true)
+#
+#     get "/auth/google" do |env|
+#       send_to_sign_in(env, GOOGLE)
+#     end
+#
+#     get "/auth/google/callback" do |env|
+#       case who = signed_in(env, GOOGLE)
+#       in Identity then session(env)["user"] = "#{who.issuer} #{who.subject}"; env.redirect("/", 303)
+#       in OidcError then env.halt(401, "Not signed in")
+#       end
+#     end
+#
+# What has to come back unchanged waits in the session, which iyi-web keeps in
+# an encrypted cookie. That cookie has to be `same_site: "Lax"`, as it is by
+# default: with "Strict" the browser leaves it out when it comes back.
+module iyi_web
+
+import std/json::{JSON}
+import std/text
+import web/iyi_web/context::{Context}
+import web/iyi_web/session::{session}
+import client::{Identity, OidcClient, OidcError, OidcKind, Ticket}
+
+# Where a sign-in waits in the session. One for each client, so that Google's
+# and Microsoft's do not take each other's place.
+def place(client : OidcClient) : String
+  "_oidc #{client.issuer} #{client.client_id}"
+end
+
+# Sends the browser to the provider. Where that cannot be done, because the
+# provider cannot be reached, the error is the answer and nothing was sent.
+pub def send_to_sign_in(env : Context, client : OidcClient) : Nil | OidcError | Cancelled
+  ticket = client.start!
+  session(env).set(place(client), [ticket.state, ticket.nonce, ticket.verifier, ticket.begun_at.to_s])
+  # Not to be shown again from memory with an old ticket.
+  env.response.headers["Cache-Control"] = "no-store"
+  env.redirect(ticket.url, 302)
+  nil
+end
+
+# Who came back from the provider. The session gets a new id, and whatever
+# else is in it stays: keep the user there next.
+pub def signed_in(env : Context, client : OidcClient) : Identity | OidcError | Cancelled
+  kept = session(env)
+  waiting = kept.json?(place(client))
+  parts = waiting.nil? ? nil : waiting.as_a?
+  # Good for one time, however it ends.
+  kept.delete(place(client))
+  env.response.headers["Cache-Control"] = "no-store"
+  if parts.nil? || parts.size != 4
+    return OidcError.new(OidcKind::Mismatch, "no sign-in was begun in this browser, or it is over")
+  end
+  words = parts.map { |one| one.as_s? || "" }
+  ticket = Ticket.new("", words[0], words[1], words[2], words[3].to_i64? || 0_i64)
+  who = client.finish(ticket, env.request.query_string)!
+  kept.regenerate
+  who
+end

@@ -1,0 +1,444 @@
+# Signing in with Google, Microsoft, or any other provider that speaks OpenID
+# Connect: the authorization code flow with PKCE, for a program with a secret,
+# which is a web server.
+#
+#     google = OidcClient.google(id, secret, "https://example.com/auth/google/callback")
+#     ticket = google.start!                   # send the browser to ticket.url
+#     who = google.finish(ticket, query)!      # with what it came back with
+#     who.subject                              # the same for ever at this issuer
+#
+# `iyi_web` does both for iyi-web and keeps the ticket in the session. This file
+# knows nothing of any web framework.
+module client
+
+import std/base64::{Base64}
+import std/crypto::{Subtle}
+import std/digest::{SHA256}
+import std/http::{HTTP, HTTPError}
+import std/int
+import std/json::{Any, JSON}
+import std/mutex::{Mutex}
+import std/random::{Random}
+import std/socket::{SocketError}
+import std/text
+import std/time::{Time}
+import std/uri::{Params, URI}
+import signing::{allowed?, Read, coded, key_for?, read, signed_by?}
+
+pub enum OidcKind
+  # The settings cannot work, or the provider's own do not fit them.
+  Setup
+  # The provider could not be reached, or answered with an error of its own.
+  Provider
+  # The user said no, or the provider refused; see `code`.
+  Refused
+  # What came back does not belong to the sign-in that was begun: it was too
+  # late, begun in another browser, or forged.
+  Mismatch
+  # The provider's word about the user does not hold.
+  Token
+end
+
+pub class OidcError
+  getter kind : OidcKind
+  getter message : String
+  # What the provider calls it: "access_denied", "invalid_grant"...
+  getter code : String?
+
+  def initialize(@kind : OidcKind, @message : String, @code : String? = nil)
+  end
+end
+
+impl Error for OidcError
+  def message : String
+    @message
+  end
+end
+
+# Who signed in.
+pub struct Identity
+  # Together these two name the user, and nothing else does: an address can
+  # change hands.
+  getter issuer : String
+  getter subject : String
+  getter email : String?
+  # Whether the provider says that the address is the user's. Microsoft does
+  # not say, so it is false there: anybody can set up a tenant and write any
+  # address into it.
+  getter email_verified : Bool
+  getter name : String?
+  getter picture : String?
+  # Everything the provider said, checked.
+  getter claims : Hash(String, Any)
+  # For asking the provider more, with `userinfo`.
+  getter access_token : String
+
+  def initialize(@issuer : String, @subject : String, @email : String?, @email_verified : Bool, @name : String?, @picture : String?, @claims : Hash(String, Any), @access_token : String)
+  end
+end
+
+# A sign-in under way. It stays with the browser that began it, where nobody
+# else can read or change it: an encrypted cookie, or a session on the server.
+pub struct Ticket
+  # Where the browser goes.
+  getter url : String
+  getter state : String
+  getter nonce : String
+  getter verifier : String
+  getter begun_at : Int64
+
+  def initialize(@url : String, @state : String, @nonce : String, @verifier : String, @begun_at : Int64)
+  end
+end
+
+# What a provider says of itself, and its keys.
+struct Provider
+  getter issuer : String
+  getter authorize_url : String
+  getter token_url : String
+  getter keys_url : String
+  getter userinfo_url : String?
+  getter basic_only : Bool
+  getter names_issuer : Bool
+
+  def initialize(@issuer : String, @authorize_url : String, @token_url : String, @keys_url : String, @userinfo_url : String?, @basic_only : Bool, @names_issuer : Bool)
+  end
+end
+
+struct Known
+  getter value : String
+  getter at : Float64
+
+  def initialize(@value : String, @at : Float64)
+  end
+end
+
+MICROSOFT = "https://login.microsoftonline.com/"
+
+# Whether *issuer*, which a token names, is the provider that calls itself
+# *known*. Microsoft has one for each tenant, and says "{tenantid}" where
+# several may come; the token names its own in "tid".
+pub def issued_by?(issuer : String, known : String, tenant : String?) : Bool
+  return issuer == known unless known.includes?("{tenantid}")
+  return false if tenant.nil? || tenant.size != 36 || !tenant.chars.all? { |char| char.ascii_alphanumeric? || char == '-' }
+  issuer == known.gsub("{tenantid}", tenant)
+end
+
+# One application at one provider. It can be used by every core at once: make
+# one when the program starts and keep it.
+pub class OidcClient
+  # What the user has to come back within, in seconds.
+  LASTS = 600
+  # How far the provider's clock may be from ours, in seconds.
+  SKEW = 60
+  # How long what the provider says of itself is believed, in seconds.
+  KEEP = 3600
+  # A key nobody has heard of makes the keys be asked for again, at most this
+  # often, in seconds: anybody can send one.
+  AGAIN = 30
+  # The most an answer may be, in bytes.
+  MOST = 1048576_i64
+
+  # The issuer that was asked for; of a Microsoft client for several tenants
+  # the one with "{tenantid}" in it is the provider's.
+  getter issuer : String
+  getter client_id : String
+  getter redirect_uri : String
+  getter scope : String
+  @secret : String
+  @domain : String?
+  @prompt : String?
+  @timeout_ms : Int32
+  @kept : Mutex(Hash(String, Known))
+
+  # Any provider: *issuer* is its address, as in "https://keycloak.example/realms/main".
+  # *redirect_uri* is where the browser comes back to, exactly as the provider
+  # has it. *domain* lets in only the accounts of that Google Workspace.
+  # *prompt* is sent along: "select_account" lets the user choose each time.
+  def initialize(@issuer : String, @client_id : String, @secret : String, @redirect_uri : String, @scope : String = "openid email profile", @domain : String? = nil, @prompt : String? = nil, @timeout_ms : Int32 = 10000)
+    raise "OidcClient: the client id is empty" if @client_id == ""
+    raise "OidcClient: the client secret is empty" if @secret == ""
+    raise "OidcClient: #{@issuer.inspect} is no https:// address" unless OidcClient.safe?(@issuer)
+    raise "OidcClient: #{@redirect_uri.inspect} is no https:// address" unless OidcClient.safe?(@redirect_uri)
+    raise "OidcClient: the scope has no \"openid\"" unless @scope.split(" ").includes?("openid")
+    raise "OidcClient: a timeout of #{@timeout_ms} ms" if @timeout_ms < 1
+    @kept = Mutex.new { {} of String => Known }
+  end
+
+  def self.google(client_id : String, secret : String, redirect_uri : String, domain : String? = nil, prompt : String? = nil) : OidcClient
+    OidcClient.new("https://accounts.google.com", client_id, secret, redirect_uri, domain: domain, prompt: prompt)
+  end
+
+  # *tenant* is the company's, by its id or its domain, and then only its own
+  # people come in. "common" takes everybody's account, "organizations" those
+  # of every company and "consumers" the personal ones.
+  def self.microsoft(client_id : String, secret : String, redirect_uri : String, tenant : String, prompt : String? = nil) : OidcClient
+    raise "OidcClient: #{tenant.inspect} is no tenant" if tenant == "" || !tenant.chars.all? { |char| char.ascii_alphanumeric? || char == '-' || char == '.' }
+    OidcClient.new("#{MICROSOFT}#{tenant}/v2.0", client_id, secret, redirect_uri, prompt: prompt)
+  end
+
+  # https://, or http:// to this computer, for trying things out.
+  def self.safe?(url : String) : Bool
+    return true if url.starts_with?("https://") && url.bytesize > 8
+    {"http://localhost", "http://127.0.0.1", "http://[::1]"}.each do |here|
+      return true if url == here || url.starts_with?("#{here}:") || url.starts_with?("#{here}/")
+    end
+    false
+  end
+
+  # The secret stays out of logs.
+  def to_s : String
+    "OidcClient(#{@issuer}, #{@client_id})"
+  end
+
+  def inspect : String
+    to_s
+  end
+
+  # A new sign-in: keep the ticket for the browser and send it to `url`.
+  def start : Ticket | OidcError | Cancelled
+    provider = provider()!
+    state = secret_text
+    nonce = secret_text
+    verifier = secret_text
+    asked = Params.new
+    asked["response_type"] = "code"
+    asked["client_id"] = @client_id
+    asked["redirect_uri"] = @redirect_uri
+    asked["scope"] = @scope
+    asked["state"] = state
+    asked["nonce"] = nonce
+    asked["code_challenge"] = coded(SHA256.digest(verifier))
+    asked["code_challenge_method"] = "S256"
+    if domain = @domain
+      asked["hd"] = domain
+    end
+    if prompt = @prompt
+      asked["prompt"] = prompt
+    end
+    mark = provider.authorize_url.includes?("?") ? "&" : "?"
+    Ticket.new("#{provider.authorize_url}#{mark}#{asked.to_s}", state, nonce, verifier, Time.utc.to_unix)
+  end
+
+  # The end of it: *query* is what the browser came back with ("code=...&state=...").
+  # A ticket is good for one time: forget it before this is called.
+  def finish(ticket : Ticket, query : String) : Identity | OidcError | Cancelled
+    said = Params.parse(query)
+    state = said["state"]? || ""
+    if state == "" || !Subtle.constant_time_compare(state, ticket.state)
+      return OidcError.new(OidcKind::Mismatch, "this answer belongs to another sign-in")
+    end
+    age = Time.utc.to_unix - ticket.begun_at
+    return OidcError.new(OidcKind::Mismatch, "the sign-in took too long") if age > LASTS || age < -SKEW
+    if refused = said["error"]?
+      return OidcError.new(OidcKind::Refused, said["error_description"]? || refused, refused)
+    end
+    provider = provider()!
+    # Which provider it is that answers (RFC 9207), where it says so.
+    from = said["iss"]?
+    if from.nil? ? provider.names_issuer : provider.issuer.includes?("{tenantid}") ? !from.starts_with?(MICROSOFT) : from != provider.issuer
+      return OidcError.new(OidcKind::Mismatch, "this answer comes from another provider")
+    end
+    code = said["code"]? || ""
+    return OidcError.new(OidcKind::Mismatch, "the answer has no code") if code == ""
+    tokens = exchange(provider, code, ticket.verifier)!
+    id_token = text(tokens, "id_token")
+    return OidcError.new(OidcKind::Provider, "the provider sent no id_token") if id_token.nil?
+    claims = check(provider, id_token, ticket.nonce)!
+    Identity.new(
+      text(claims, "iss") || "", text(claims, "sub") || "", text(claims, "email"), verified?(claims),
+      text(claims, "name"), text(claims, "picture"), claims, text(tokens, "access_token") || "")
+  end
+
+  # What else the provider tells about *who*: some put the name and the address
+  # only here.
+  def userinfo(who : Identity) : Hash(String, Any) | OidcError | Cancelled
+    provider = provider()!
+    url = provider.userinfo_url
+    return OidcError.new(OidcKind::Setup, "the provider has no userinfo") if url.nil?
+    return OidcError.new(OidcKind::Setup, "there is no access token to ask with") if who.access_token == ""
+    said = ask("GET", url, {"Authorization" => "Bearer #{who.access_token}", "Accept" => "application/json"}, "")!
+    return OidcError.new(OidcKind::Token, "userinfo is about another user") if text(said, "sub") != who.subject
+    said
+  end
+
+  # The claims of *id_token*, when the provider signed it, for this client, for
+  # this sign-in, and lately (OpenID Connect Core, 3.1.3.7).
+  def check(provider : Provider, id_token : String, nonce : String) : Hash(String, Any) | OidcError | Cancelled
+    token = read(id_token)
+    return wrong("it cannot be read") if token.nil?
+    algorithm = text(token.header, "alg") || ""
+    return wrong("it is signed with #{algorithm.inspect}") unless allowed?(algorithm)
+    kid = text(token.header, "kid")
+    keys = keys_for(provider, kid, algorithm, false)!
+    keys = keys_for(provider, kid, algorithm, true)! if keys.empty?
+    return wrong("the provider has no key #{kid.inspect} for #{algorithm}") if keys.empty?
+    return wrong("the signature is not the provider's") if keys.none? { |key| signed_by?(token, key, algorithm) }
+    claims = token.claims
+
+    issuer = text(claims, "iss") || ""
+    return wrong("it is from #{issuer.inspect}") unless issued_by?(issuer, provider.issuer, text(claims, "tid"))
+    return wrong("it names no user") if (text(claims, "sub") || "") == ""
+    audience = [] of String
+    if aud = claims["aud"]?
+      if one = aud.as_s?
+        audience << one
+      elsif several = aud.as_a?
+        several.each { |each| audience << (each.as_s? || "") }
+      end
+    end
+    return wrong("it is for another application") unless audience.includes?(@client_id)
+    party = text(claims, "azp")
+    return wrong("it was given to another application") if party ? party != @client_id : audience.size > 1
+    now = Time.utc.to_unix
+    ends = moment(claims, "exp")
+    return wrong("it does not say when it ends") if ends.nil?
+    return wrong("it has expired") if ends + SKEW <= now
+    made = moment(claims, "iat")
+    return wrong("it does not say when it was made") if made.nil?
+    return wrong("it is from the future; is the clock right?") if made - SKEW > now
+    from = moment(claims, "nbf")
+    return wrong("it is not valid yet; is the clock right?") if from && from - SKEW > now
+    said = text(claims, "nonce") || ""
+    return wrong("it was made for another sign-in") if said == "" || !Subtle.constant_time_compare(said, nonce)
+    if domain = @domain
+      # The page at Google can be changed to offer other accounts too.
+      return OidcError.new(OidcKind::Refused, "only accounts of #{domain} may sign in", "wrong_domain") if text(claims, "hd") != domain
+    end
+    claims
+  end
+
+  private def wrong(why : String) : OidcError
+    OidcError.new(OidcKind::Token, "the id_token is not good: #{why}")
+  end
+
+  private def verified?(claims : Hash(String, Any)) : Bool
+    said = claims["email_verified"]?
+    return false if said.nil?
+    # Some write it as a word.
+    said.as_bool? == true || said.as_s? == "true"
+  end
+
+  private def exchange(provider : Provider, code : String, verifier : String) : Hash(String, Any) | OidcError | Cancelled
+    form = Params.new
+    form["grant_type"] = "authorization_code"
+    form["code"] = code
+    form["redirect_uri"] = @redirect_uri
+    form["code_verifier"] = verifier
+    headers = {"Content-Type" => "application/x-www-form-urlencoded", "Accept" => "application/json"}
+    if provider.basic_only
+      headers["Authorization"] = "Basic #{Base64.encode_secret("#{URI.encode_www_form(@client_id)}:#{URI.encode_www_form(@secret)}")}"
+    else
+      form["client_id"] = @client_id
+      form["client_secret"] = @secret
+    end
+    ask("POST", provider.token_url, headers, form.to_s)
+  end
+
+  # The provider's own words about where everything is (OpenID Connect
+  # Discovery).
+  private def provider : Provider | OidcError | Cancelled
+    base = @issuer.ends_with?("/") ? @issuer[0, @issuer.bytesize - 1] : @issuer
+    said = kept("#{base}/.well-known/openid-configuration", false)!
+    issuer = text(said, "issuer") || ""
+    # Of a tenant asked for by its domain Microsoft names the id.
+    if issuer != @issuer && !(@issuer.starts_with?(MICROSOFT) && issuer.starts_with?(MICROSOFT))
+      return OidcError.new(OidcKind::Setup, "the provider at #{@issuer} calls itself #{issuer.inspect}")
+    end
+    urls = {"authorization_endpoint", "token_endpoint", "jwks_uri"}.map { |name| text(said, name) || "" }
+    urls.each do |url|
+      return OidcError.new(OidcKind::Setup, "the provider at #{@issuer} does not say where to sign in safely") unless OidcClient.safe?(url)
+    end
+    info = text(said, "userinfo_endpoint")
+    info = nil if info && !OidcClient.safe?(info)
+    ways = said["token_endpoint_auth_methods_supported"]?
+    listed = ways.nil? ? nil : ways.as_a?
+    # Basic is what it is when nothing is said (Discovery, 3).
+    basic = listed.nil? || listed.none? { |way| way.as_s? == "client_secret_post" }
+    names = said["authorization_response_iss_parameter_supported"]?
+    Provider.new(issuer, urls[0], urls[1], urls[2], info, basic, !names.nil? && names.as_bool? == true)
+  end
+
+  # The keys that may have signed it. *again* asks the provider for new ones.
+  private def keys_for(provider : Provider, kid : String?, algorithm : String, again : Bool) : Array(Any) | OidcError | Cancelled
+    said = kept(provider.keys_url, again)!
+    list = said["keys"]?
+    found = [] of Any
+    keys = list.nil? ? nil : list.as_a?
+    return OidcError.new(OidcKind::Provider, "the provider has no keys") if keys.nil?
+    keys.each do |jwk|
+      next if jwk.as_h?.nil?
+      name = jwk["kid"]?
+      next if kid && (name.nil? || name.as_s? != kid)
+      found << jwk if key_for?(jwk, algorithm)
+    end
+    found
+  end
+
+  # What is at *url*, from memory while it is fresh.
+  private def kept(url : String, again : Bool) : Hash(String, Any) | OidcError | Cancelled
+    now = Time.monotonic.total_seconds
+    known = @kept.get { |all| all[url]? }
+    return known if known.is_a?(Cancelled)
+    unless known.nil? || now - known.at > (again ? AGAIN : KEEP)
+      return parsed(known.value)
+    end
+    body = fetch("GET", url, {"Accept" => "application/json"}, "")
+    if body.is_a?(OidcError)
+      # The old ones do for a while when the provider is away.
+      return known.nil? || again || now - known.at > KEEP * 24 ? body : parsed(known.value)
+    end
+    return body if body.is_a?(Cancelled)
+    read = parsed(body)!
+    @kept.lock { |all| all[url] = Known.new(body, now) }!
+    read
+  end
+
+  private def ask(method : String, url : String, headers : Hash(String, String), body : String) : Hash(String, Any) | OidcError | Cancelled
+    parsed(fetch(method, url, headers, body)!)
+  end
+
+  private def parsed(body : String) : Hash(String, Any) | OidcError
+    read = JSON.parse?(body)
+    found = read.nil? ? nil : read.as_h?
+    found || OidcError.new(OidcKind::Provider, "the provider's answer is not JSON")
+  end
+
+  # No redirect is followed: the secret goes where it is meant to, or nowhere.
+  private def fetch(method : String, url : String, headers : Hash(String, String), body : String) : String | OidcError | Cancelled
+    host = url.split("/")[2]? || url
+    answer = HTTP.open(method, url, headers, body, redirects: 0, timeout_ms: @timeout_ms) do |response|
+      {response.status, response.body_io.read_all(MOST)}
+    end
+    case answer
+    in Cancelled              then return answer
+    in SocketError, HTTPError then return OidcError.new(OidcKind::Provider, "#{host} cannot be reached: #{answer.message}")
+    in Tuple(Int32, String | Cancelled | SocketError | HTTPError)
+      status, said = answer
+      return said if said.is_a?(Cancelled)
+      return OidcError.new(OidcKind::Provider, "#{host} did not finish its answer: #{said.message}") unless said.is_a?(String)
+      return said if status == 200
+      read = JSON.parse?(said)
+      told = read.nil? ? nil : read.as_h?
+      code = told.nil? ? nil : text(told, "error")
+      why = told.nil? ? nil : text(told, "error_description")
+      OidcError.new(OidcKind::Provider, "#{host} answered #{status}#{code ? ", #{code}" : ""}#{why ? ": #{why}" : ""}", code)
+    end
+  end
+
+  private def text(said : Hash(String, Any), name : String) : String?
+    found = said[name]?
+    found.nil? ? nil : found.as_s?
+  end
+
+  private def moment(claims : Hash(String, Any), name : String) : Int64?
+    found = claims[name]?
+    at = found.nil? ? nil : found.as_f?
+    at.nil? || at.abs > 1.0e15 ? nil : at.to_i64
+  end
+
+  # 256 bits nobody can guess.
+  private def secret_text : String
+    coded(Random::Secure.random_bytes(32))
+  end
+end

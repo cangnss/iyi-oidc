@@ -1,0 +1,47 @@
+# A site that lets in whoever Google knows:
+#
+#     GOOGLE_ID=... GOOGLE_SECRET=... iyi run examples/site.iyi
+#
+# With ISSUER it is another provider: ISSUER=https://keycloak.example/realms/main
+module examples/site
+
+import std/html::{HTML}
+import web/iyi_web/dsl::*
+import web/iyi_web/session::{SessionHandler, session}
+import web/iyi_web/token::{random_hex}
+import client::{Identity, OidcClient, OidcError}
+import iyi_web::{send_to_sign_in, signed_in}
+
+def setting(name : String) : String
+  Program.env(name) || raise "#{name} is not set"
+end
+
+PROVIDER = OidcClient.new(Program.env("ISSUER") || "https://accounts.google.com", setting("GOOGLE_ID"), setting("GOOGLE_SECRET"), "http://localhost:3000/callback")
+
+use SessionHandler.new(Program.env("SESSION_SECRET") || random_hex(32))
+
+get "/" do |env|
+  name = session(env)["name"]?
+  env.html(name ? "<p>Signed in: #{HTML.escape(name)}</p>" : "<p><a href=\"/sign-in\">Sign in</a></p>")
+end
+
+get "/sign-in" do |env|
+  failed = send_to_sign_in(env, PROVIDER)
+  failed.is_a?(OidcError) ? env.halt(503, failed.message) : nil
+end
+
+get "/callback" do |env|
+  who = signed_in(env, PROVIDER)
+  case who
+  in Identity
+    session(env)["user"] = "#{who.issuer} #{who.subject}"
+    session(env)["name"] = who.name || who.email || who.subject
+    env.redirect("/", 303)
+  in OidcError
+    env.halt(401, who.message)
+  in Cancelled
+    env.halt(503)
+  end
+end
+
+run
