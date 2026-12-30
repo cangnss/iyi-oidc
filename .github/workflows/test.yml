@@ -18,6 +18,10 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: iyi fmt --check .
+      # First and alone: it fetches iyi-web, which the tests, built side by
+      # side, would do at the same time (iyi 0.22 fails then).
+      - name: Build the example
+        run: iyi build -o "$RUNNER_TEMP/site" examples/site.iyi
       - run: iyi test test/
       - uses: actions/setup-node@v4
         if: runner.os == 'Linux'
