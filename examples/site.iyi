@@ -3,7 +3,8 @@
 #     GOOGLE_ID=... GOOGLE_SECRET=... iyi run examples/site.iyi
 #
 # It is at http://localhost:3000, or with PORT=3002 somewhere else; the provider
-# has to know that address with /callback behind it.
+# has to know that address with /callback behind it, and the address itself as one to
+# come back to after signing out, if it has such a list.
 #
 # With ISSUER it is another provider: ISSUER=https://keycloak.example/realms/main
 module examples/site
@@ -13,7 +14,7 @@ import web/iyi_web/dsl::*
 import web/iyi_web/session::{SessionHandler, session}
 import web/iyi_web/token::{random_hex}
 import client::{Identity, OidcClient, OidcError}
-import iyi_web::{send_to_sign_in, signed_in}
+import iyi_web::{send_to_sign_in, send_to_sign_out, signed_in}
 
 def setting(name : String) : String
   Program.env(name) || raise "#{name} is not set"
@@ -26,7 +27,7 @@ use SessionHandler.new(Program.env("SESSION_SECRET") || random_hex(32))
 
 get "/" do |env|
   name = session(env)["name"]?
-  env.html(name ? "<p>Signed in: #{HTML.escape(name)}</p>" : "<p><a href=\"/sign-in\">Sign in</a></p>")
+  env.html(name ? "<p>Signed in: #{HTML.escape(name)}</p><form method=\"post\" action=\"/sign-out\"><button>Sign out</button></form>" : "<p><a href=\"/sign-in\">Sign in</a></p>")
 end
 
 get "/sign-in" do |env|
@@ -39,6 +40,8 @@ get "/callback" do |env|
   case who
   in Identity
     session(env)["user"] = "#{who.issuer} #{who.subject}"
+    # A cookie holds 4 KB, and some providers write a lot into their tokens.
+    session(env)["id_token"] = who.id_token if who.id_token.bytesize < 1500
     session(env)["name"] = who.name || who.email || who.subject
     env.redirect("/", 303)
   in OidcError
@@ -47,6 +50,12 @@ get "/callback" do |env|
   in Cancelled
     env.halt(503)
   end
+end
+
+post "/sign-out" do |env|
+  failed = send_to_sign_out(env, PROVIDER, "http://localhost:#{PORT}/", session(env)["id_token"]?)
+  # Out here, if not there.
+  failed.is_a?(OidcError) ? env.redirect("/", 303) : nil
 end
 
 # Only for this computer. iyi-web reads PORT itself.

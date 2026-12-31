@@ -1,5 +1,6 @@
 module test/safety_test
 
+import std/socket::{IyiSocket}
 import std/text
 import std/time::{Time}
 import std/uri::{Params, URI}
@@ -116,4 +117,38 @@ test "11 an https:// provider is not left for http://" do
   assert OidcClient.safe?("https://accounts.google.com")
   {"https://a@b.example/", "https://b.example/#x", "https://b.example/a b", "https://b.example\\@c.example/", "https:///x", "HTTPS://", "javascript:alert(1)", "http://localhost.evil.example/"}.each { |url| assert !OidcClient.safe?(url) }
   {"http://localhost", "http://localhost:3000/x?y=z", "http://[::1]:80/", "https://b.example:8443/realms/main"}.each { |url| assert OidcClient.safe?(url) }
+end
+
+test "a token goes back only to the provider that gave it, and only our own" do
+  with_provider do |fake|
+    fake.metadata = %(,"end_session_endpoint":"#{fake.url}/out")
+    client = OidcClient.new(fake.url, "app-1", "secret", "http://localhost:3000/callback")
+    sent = ->(token : String) { client.sign_out_url("http://localhost:3000/", token).as(String).includes?("id_token_hint") }
+    assert sent.call(fake.id_token)
+    fake.claims = {"aud" => %(["app-2","app-1"])}
+    assert sent.call(fake.id_token)
+    [{"iss" => %("https://accounts.google.com")}, {"iss" => ""}, {"aud" => %("app-2")}, {"aud" => ""}].each do |claims|
+      fake.claims = claims
+      assert !sent.call(fake.id_token)
+    end
+    ["", "x", "a.b.c", "x&post_logout_redirect_uri=https://evil.example/"].each { |token| assert !sent.call(token) }
+  end
+end
+
+test "signing out does not wait for a provider that hangs" do
+  hangs = IyiSocket.listen("127.0.0.1", 0).as(IyiSocket)
+  client = OidcClient.new("http://127.0.0.1:#{hangs.local_port}", "app-1", "secret", "http://localhost:3000/callback", timeout_ms: 20000)
+  before = Time.monotonic.total_seconds
+  assert client.sign_out_url("http://localhost:3000/").is_a?(OidcError)
+  assert Time.monotonic.total_seconds - before < 5
+  hangs.close
+end
+
+test "signing out asks nothing of a provider that is known, however long ago" do
+  with_provider do |fake|
+    fake.metadata = %(,"end_session_endpoint":"#{fake.url}/out")
+    client = OidcClient.new(fake.url, "app-1", "secret", "http://localhost:3000/callback", keep_s: 0)
+    3.times { assert client.sign_out_url("http://localhost:3000/").is_a?(String) }
+    assert fake.asked.size == 1
+  end
 end

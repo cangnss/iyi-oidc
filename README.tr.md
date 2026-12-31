@@ -11,9 +11,11 @@
 - [Microsoft ve diğerleri](#microsoft-ve-diğerleri)
 - [Kim girdi?](#kim-girdi)
 - [Yalnızca tanıdıklarını içeri almak](#yalnızca-tanıdıklarını-içeri-almak)
+- [Çıkış](#çıkış)
 - [Hata olursa](#hata-olursa)
 - [Yayına alırken](#yayına-alırken)
 - [Başvuru](#başvuru)
+- [Diğer paketlerle karşılaştırma](#diğer-paketlerle-karşılaştırma)
 
 ## Nasıl çalışır?
 
@@ -157,11 +159,32 @@ more = KEYCLOAK.userinfo(who) # Hash(String, Any) | OidcError | Cancelled
 Giriş, kişinin kim olduğunu söyler, içeri girebileceğini değil. Google hesabı herkeste var.
 
 - **Tek şirket:** `OidcClient.google(id, secret, callback, domain: "firma.com")` yalnızca o Google Workspace'in hesaplarını alır. Microsoft'ta aynı işi `tenant: "firma.com"` yapar.
+- **Google'da birden fazla şirket:** `domain: ["firma.com", "firma.de"]`. Google'ın sayfası bu durumda her şirketin hesabını gösterir, listede olmayanı bu paket geri çevirir.
 - **Senin eklediğin kişiler:** ilk girişte, *yalnızca* `who.email_verified` doğruysa, kendi kullanıcıların arasında `who.email` adresini ara ve bulduğun kayda `issuer` ile `subject` değerlerini yaz. Sonraki girişlerde bu ikisiyle bul.
 
 **Doğrulanmamış adresle asla eşleştirme.** Herkes kendi Microsoft kiracısını açıp içine senin adresini yazabilir. Microsoft adrese kefil olmaz, bu yüzden orada `email_verified` hep yanlıştır. Google, `@gmail.com` adreslerine ve `hd` bilgisindeki alan adına tam kefildir; başka bir adres için yalnızca bir zamanlar kullanıcının olduğunu söyler.
 
 **Zaten giriş yapmış bir hesaba Google bağlayacaksan**, `send_to_sign_in` öncesinde POST ile gönderilen ve CSRF anahtarı taşıyan bir form kullan. Düz bir bağlantıya başka bir siteden de gidilebilir, böylece biri kendi Google hesabını senin kullanıcına bağlayabilir.
+
+## Çıkış
+
+`session(env).clear` yalnızca senin sitenden çıkarır. Tarayıcı serviste hâlâ giriş yapmış durumdadır. Ortak kullanılan bir bilgisayarda "Giriş" düğmesine basan sonraki kişi, öncekinin hesabıyla girebilir. İkisinden birden çıkarmak için:
+
+```iyi
+import oidc/iyi_web::{send_to_sign_in, send_to_sign_out, signed_in}
+
+post "/cikis" do |env|
+  failed = send_to_sign_out(env, KEYCLOAK, "#{SITE}/")
+  # Servise ulaşılamadı, ama senin sitenden çıkıldı.
+  failed.is_a?(OidcError) ? env.redirect("/", 303) : nil
+end
+```
+
+- Üçüncü değer, tarayıcının çıkıştan sonra döneceği adrestir. Giriş dönüş adresiyle aynı sitede olmalı ve servis onu tanımalı. Keycloak'ta bu alanın adı **Valid post logout redirect URIs**; Microsoft'ta bir redirect URI olarak daha eklenir.
+- Ne olursa olsun oturum boşaltılır. Yanıt vermeyen servis yalnızca birkaç saniye beklenir.
+- Çıkışı buradaki gibi POST ile gönderilen bir form yap. Düz bir bağlantıya başka bir siteden de gidilebilir, bu da kullanıcılarını istemeden çıkarır.
+- **Google'da böyle bir çıkış yok.** Tarayıcı doğrudan üçüncü değerdeki adrese gider, Google hesabı açık kalır. Ortak bilgisayarlarda istemciye `prompt: "select_account"` ekle ki kimse hesap seçmeden giremesin.
+- Okta gibi bazı servisler, kullanıcının girerken aldığı kimliği de görmek ister. Bazıları da onu görünce daha az soru sorar. Girişte `who.id_token` değerini sakla ve dördüncü değer olarak ver: `send_to_sign_out(env, OKTA, "#{SITE}/", session(env)["id_token"]?)`. Boyuna dikkat et: iyi-web'in oturum çerezi 4 KB alır, aşılırsa hata verir. İçinde çok grup yazan bir kimlik bundan uzun olabilir, o zaman veritabanında sakla. Tarayıcı bu kimliği adresin içinde taşır, yani geçmişte ve servisin kayıtlarında, içindeki ad ve e-posta ile birlikte görünebilir: servis istemiyorsa verme. Başka bir servisin kimliği hiçbir zaman gönderilmez.
 
 ## Hata olursa
 
@@ -202,8 +225,12 @@ OidcClient.new(issuer, client_id, secret, redirect_uri, scope: "openid email pro
 
 send_to_sign_in(env, client) # Nil | OidcError | Cancelled
 signed_in(env, client)       # Identity | OidcError | Cancelled
+send_to_sign_out(env, client, back_to, id_token = nil) # Nil | OidcError | Cancelled
 client.userinfo(who)         # Hash(String, Any) | OidcError | Cancelled
+client.sign_out_url(back_to, id_token = nil) # String, yoksa nil | OidcError | Cancelled
 ```
+
+- `domain` tek bir alan adı ya da alan adlarından oluşan bir dizidir.
 
 - `prompt: "select_account"` her seferinde hesap seçtirir.
 - İstemciyi program açılırken bir kez oluştur. Bütün çekirdekler aynı anda kullanabilir, servisin anahtarlarını bir saat hatırlar.
@@ -231,7 +258,28 @@ Bileti yalnızca o tarayıcının taşıdığı ve kimsenin okuyamadığı bir y
 ### Yok
 
 - GitHub gibi yalnızca OAuth 2.0 kullanan servisler: imzalı kimlik vermezler
-- Yenileme anahtarları, serviste de çıkış yapma, şifreli kimlikler, gizli anahtarı olmayan istemciler (mobil uygulamalar)
+- Yenileme anahtarları, şifreli kimlikler, gizli anahtarı olmayan istemciler (mobil uygulamalar)
+- Kullanıcı serviste çıkınca servisin siteye haber vermesi (back-channel logout)
+
+## Diğer paketlerle karşılaştırma
+
+Hangisi neyi kendisi yapıyor, neyi sana bırakıyor? Aralık 2026'da kaynak kodlarından okundu, yan yana ölçüm yapılmadı.
+
+| | iyi-oidc 0.2 | [openid-client](https://github.com/panva/openid-client) 6.9 (Node) | [go-oidc](https://github.com/coreos/go-oidc) 3 (Go) | [Authlib](https://github.com/authlib/authlib) 1.10 (Python) | [omniauth_openid_connect](https://github.com/omniauth/omniauth_openid_connect) 0.9 (Ruby) |
+|---|---|---|---|---|---|
+| `state` ve `nonce` | Üretir ve denetler | Sen üretirsin, o denetler | Sen üretir ve denetlersin | Üretir ve denetler | Üretir ve denetler |
+| PKCE | Her zaman | Sen eklersin | `x/oauth2` ile sen eklersin | Ayarla | Ayarla |
+| Kimliğin imzası | Her zaman denetlenir | Ayarla¹ | Denetlenir | Denetlenir | Denetlenir |
+| Serviste çıkış | Var | Var | Sen yazarsın | Var | Var |
+| Yenileme anahtarı | Yok | Var | `x/oauth2` ile | Var | Anahtarı sana verir |
+| PAR, DPoP, CIBA | Yok | Var | Yok | Yok | Yok |
+| OpenID Foundation sertifikası | Yok | Var | – | – | – |
+
+¹ OpenID Connect, kimlik doğrudan servisten HTTPS ile alındığında buna izin verir; burada da öyle alınır.
+
+"–": kesin olarak araştırılmadı.
+
+Diğerlerinin arkasında yılların kullanımı var, bunun yok. Sunduğu şey şu: giriş için iki yol yazmak yeter ve güvenlik için karar vermen gerekmez. Açılacak bir ayar yok, dolayısıyla unutulacak bir ayar da yok.
 
 ## Testler
 
@@ -240,6 +288,6 @@ iyi test test/
 cd interop && npm install && node check.mjs
 ```
 
-İlkinde, denetlenen her konuda yalan söyleyen sahte bir servis var. İkincisi OpenID sertifikalı [oidc-provider](https://github.com/panva/node-oidc-provider) sunucusuna dokuz imza türüyle giriş yapar.
+İlkinde, denetlenen her konuda yalan söyleyen sahte bir servis var. İkincisi OpenID sertifikalı [oidc-provider](https://github.com/panva/node-oidc-provider) sunucusuna dokuz imza türüyle giriş yapar ve oradan çıkar.
 
 iyi 0.22 ve iyi-web 0.7 ya da yenisi gerekir. Apache-2.0.

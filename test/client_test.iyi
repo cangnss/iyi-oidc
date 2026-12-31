@@ -7,7 +7,7 @@ import std/uri::{Params, URI}
 import client::{Identity, OidcClient, OidcError, OidcKind, Ticket, issued_by?}
 import test/provider::{FakeProvider, with_provider}
 
-def app(fake : FakeProvider, domain : String? = nil) : OidcClient
+def app(fake : FakeProvider, domain : String | Array(String) | Nil = nil) : OidcClient
   OidcClient.new(fake.url, "app-1", "s3cret&+ü", "http://localhost:3000/callback", domain: domain, timeout_ms: 2000)
 end
 
@@ -267,4 +267,53 @@ test "Microsoft's tenants" do
   assert !issued_by?("https://login.microsoftonline.com/x/../y/v2.0", many, "x/../y")
   # Another company's, where one was asked for.
   assert !issued_by?("https://login.microsoftonline.com/00000000-6c67-4c5b-b112-36a304b66dad/v2.0", mine, "00000000-6c67-4c5b-b112-36a304b66dad")
+end
+
+test "several companies may come in, and nobody else" do
+  {
+    { %("company.com"), true }, { %("company.de"), true }, { %("other.com"), false }, { %("COMPANY.COM"), false }, { %(""), false }, {"", false},
+    { %("company.com, company.de"), false }, { %(["company.com"]), false }, { %("*"), false },
+  }.each do |hd, welcome|
+    with_provider do |fake|
+      fake.claims["hd"] = hd
+      client = app(fake, ["company.com", "company.de"])
+      assert URI.parse(client.start.as(Ticket).url).as(URI).query_params["hd"] == "*"
+      who = go(fake, client)
+      assert welcome ? who.is_a?(Identity) : refused(who, OidcKind::Refused, "only accounts of company.com, company.de")
+    end
+  end
+end
+
+test "a domain in capitals is the same domain" do
+  with_provider do |fake|
+    fake.claims["hd"] = %("company.com")
+    assert go(fake, app(fake, "Company.COM")).is_a?(Identity)
+  end
+end
+
+test "where to sign out at the provider" do
+  with_provider do |fake|
+    # It has no such place.
+    assert app(fake).sign_out_url("http://localhost:3000/").nil?
+  end
+  with_provider do |fake|
+    fake.metadata = %(,"end_session_endpoint":"#{fake.url}/out?a=1")
+    client = app(fake)
+    url = client.sign_out_url("http://localhost:3000/bye?x=1&y=2").as(String)
+    assert url.starts_with?("#{fake.url}/out?a=1&")
+    query = URI.parse(url).as(URI).query_params
+    assert query["client_id"] == "app-1"
+    assert query["post_logout_redirect_uri"] == "http://localhost:3000/bye?x=1&y=2"
+    assert query["id_token_hint"]?.nil?
+    who = go(fake, client).as(Identity)
+    assert who.id_token.split(".").size == 3
+    url = client.sign_out_url("http://localhost:3000/bye", who.id_token).as(String)
+    assert URI.parse(url).as(URI).query_params["id_token_hint"] == who.id_token
+    assert refused(client.sign_out_url("http://example.com/"), OidcKind::Setup, "no https://")
+  end
+  with_provider do |fake|
+    # Not one that is no address to send anybody to.
+    fake.metadata = %(,"end_session_endpoint":"javascript:alert(1)")
+    assert app(fake).sign_out_url("http://localhost:3000/").nil?
+  end
 end

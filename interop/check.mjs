@@ -34,9 +34,16 @@ class Browser {
   }
 }
 
-async function round(alg, method, deny) {
+// Whether the provider wants a login before it lets the browser through.
+async function asked(browser) {
+  let at = await browser.go(`${APP}/sign-in`);
+  for (let i = 0; i < 12 && at.to && !at.to.startsWith(APP); i++) at = await browser.go(at.to);
+  return !at.to;
+}
+
+async function round(alg, method, deny, leave) {
   const provider = new Provider(issuer, {
-    clients: [{ client_id: "app:1", client_secret: "s3cret&+ %:x", redirect_uris: [`${APP}/callback`], id_token_signed_response_alg: alg, token_endpoint_auth_method: method, response_types: ["code"], grant_types: ["authorization_code"] }],
+    clients: [{ client_id: "app:1", client_secret: "s3cret&+ %:x", redirect_uris: [`${APP}/callback`], post_logout_redirect_uris: [`${APP}/`], id_token_signed_response_alg: alg, token_endpoint_auth_method: method, response_types: ["code"], grant_types: ["authorization_code"] }],
     clientAuthMethods: [method],
     jwks: { keys }, cookies: { keys: ["for the test"] }, conformIdTokenClaims: false,
     enabledJWA: { idTokenSigningAlgValues: ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"] },
@@ -64,6 +71,20 @@ async function round(alg, method, deny) {
     if (back.status !== 303) return `callback answered ${back.status}: ${back.body}`;
     const home = await ada.go(APP);
     if (!home.body.includes("Signed in: Ada &lt;Şahin&gt;")) return `home says ${home.body}`;
+    if (leave) {
+      // Still signed in there, or signing out would prove nothing.
+      if (await asked(ada)) return "the provider asked for a login too early";
+      at = await ada.go(`${APP}/sign-out`, { method: "POST" });
+      if (at.status !== 303 || !at.to.startsWith(`${issuer}/session/end?`)) return `sign-out answered ${at.status} ${at.to}`;
+      at = await ada.go(at.to);
+      // Its own page asks whether it is meant.
+      const xsrf = at.body.match(/name="xsrf" value="([^"]+)"/)?.[1];
+      if (!xsrf) return `the provider's sign-out answered ${at.status}: ${at.body.slice(0, 300)}`;
+      at = await ada.go(`${issuer}/session/end/confirm`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ xsrf, logout: "yes" }) });
+      if (at.to !== `${APP}/`) return `the provider sent the browser to ${at.to}`;
+      if ((await ada.go(APP)).body.includes("Signed in")) return "still signed in here";
+      return (await asked(ada)) ? null : "still signed in at the provider";
+    }
     const again = await ada.go(at.to);
     return again.status === 401 ? null : `the same answer twice: ${again.status}`;
   } finally {
@@ -79,4 +100,5 @@ const say = (what, wrong) => { console.log(`${wrong ? "FAIL" : "ok  "} ${what}${
 for (const alg of ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"]) say(alg, await round(alg, "client_secret_basic"));
 say("client_secret_post", await round("RS256", "client_secret_post"));
 say("the user says no", await round("RS256", "client_secret_basic", true));
+say("signing out there too", await round("RS256", "client_secret_basic", false, true));
 process.exit(bad ? 1 : 0);

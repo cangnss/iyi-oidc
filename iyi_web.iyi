@@ -1,4 +1,5 @@
-# Signing in with a provider in an iyi-web application: two routes.
+# Signing in with a provider in an iyi-web application: two routes, and a
+# third for signing out there too.
 #
 #     use SessionHandler.new(secret, secure: true)
 #
@@ -20,6 +21,7 @@ module iyi_web
 
 import std/json::{JSON}
 import std/text
+import std/uri::{URI}
 import web/iyi_web/context::{Context}
 import web/iyi_web/session::{session}
 import client::{Identity, OidcClient, OidcError, OidcKind, Ticket}
@@ -58,4 +60,32 @@ pub def signed_in(env : Context, client : OidcClient) : Identity | OidcError | C
   who = client.finish(ticket, env.request.query_string)!
   kept.regenerate
   who
+end
+
+# Signs out here, always, and at the provider where that is possible: the
+# session is emptied, and the browser goes there and comes back to *back_to*.
+# At a provider that has no sign-out, as Google has none, it goes to *back_to*
+# at once. An error means that the user is out here but not there; nothing was
+# sent then.
+#
+# *back_to* is on the site that the callback is on, so that nobody is sent
+# elsewhere through this.
+pub def send_to_sign_out(env : Context, client : OidcClient, back_to : String, id_token : String? = nil) : Nil | OidcError | Cancelled
+  session(env).clear
+  env.response.headers["Cache-Control"] = "no-store"
+  unless OidcClient.safe?(back_to) && site(back_to) == site(client.redirect_uri)
+    return OidcError.new(OidcKind::Setup, "#{back_to.inspect} is not on the site of #{client.redirect_uri}")
+  end
+  url = client.sign_out_url(back_to, id_token)!
+  # GET from here on, whatever this was.
+  env.redirect(url || back_to, 303)
+  nil
+end
+
+# https://host:port
+def site(url : String) : String
+  uri = URI.parse?(url)
+  return "" if uri.nil?
+  port = uri.port || (uri.scheme == "https" ? 443 : 80)
+  "#{uri.scheme}://#{(uri.hostname || "").downcase}:#{port}"
 end

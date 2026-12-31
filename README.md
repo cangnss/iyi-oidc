@@ -11,9 +11,11 @@ Sign in with Google, Microsoft, or any other provider that speaks OpenID Connect
 - [Microsoft and others](#microsoft-and-others)
 - [Who signed in](#who-signed-in)
 - [Letting in only those you know](#letting-in-only-those-you-know)
+- [Signing out](#signing-out)
 - [When it fails](#when-it-fails)
 - [Going live](#going-live)
 - [Reference](#reference)
+- [Next to others](#next-to-others)
 
 ## How it works
 
@@ -157,11 +159,32 @@ more = KEYCLOAK.userinfo(who) # Hash(String, Any) | OidcError | Cancelled
 Signing in says who somebody is, not that they may come in: everybody has a Google account.
 
 - **One company:** `OidcClient.google(id, secret, callback, domain: "company.com")` takes only the accounts of that Google Workspace, and `tenant: "company.com"` does the same at Microsoft.
+- **Several companies at Google:** `domain: ["company.com", "company.de"]`. Google's page then offers the accounts of any company, and this package turns away those that are not on the list.
 - **People you have added:** at the first sign-in, look for a user of yours with `who.email`, *only if* `who.email_verified` is true, and store `issuer` and `subject` with it. From then on find them by those.
 
 **Never match by an address that is not verified.** Anybody can open a Microsoft tenant and write your address into it. Microsoft does not vouch for addresses, so `email_verified` is always false there. Google vouches fully for `@gmail.com` and for the domain in the claim `hd`; of another address it says that it was the user's once.
 
 **Adding Google to an account that is signed in already** needs a form with your CSRF token, sent by POST, before `send_to_sign_in`. A plain link can be followed from any other site, and would let somebody tie their own Google account to your user's.
+
+## Signing out
+
+`session(env).clear` signs out of your site only. The browser is still signed in at the provider, so on a shared computer the next one who presses "Sign in" may come in as the last one. This signs out of both:
+
+```iyi
+import oidc/iyi_web::{send_to_sign_in, send_to_sign_out, signed_in}
+
+post "/sign-out" do |env|
+  failed = send_to_sign_out(env, KEYCLOAK, "#{SITE}/")
+  # Out of your site, though the provider could not be reached.
+  failed.is_a?(OidcError) ? env.redirect("/", 303) : nil
+end
+```
+
+- The third argument is where the browser comes back to. It has to be on the same site as the callback, and the provider has to know it: Keycloak calls it **Valid post logout redirect URIs**; at Microsoft add it as one more redirect URI.
+- The session is emptied whatever happens next, and a provider that does not answer is waited for only a few seconds.
+- Make it a form that is sent by POST, as here. A plain link could be followed from any other site, and would sign your users out.
+- **Google has no such sign-out.** The browser goes straight to the third argument and stays signed in at Google. On shared computers add `prompt: "select_account"` to the client, so that nobody comes in without choosing an account.
+- Some providers want to see the token the user came in with, Okta among them; others ask fewer questions with it. Keep `who.id_token` at sign-in and give it as the fourth argument: `send_to_sign_out(env, OKTA, "#{SITE}/", session(env)["id_token"]?)`. Mind the size: iyi-web's session cookie holds 4 KB and fails above that, and a token with many groups in it can be longer. Then keep it in your database. The browser carries the token in the address, so it can show up in its history and in the provider's logs, with the name and address of the user in it: leave it out where the provider does not need it. A token of another provider is never sent along.
 
 ## When it fails
 
@@ -202,8 +225,12 @@ OidcClient.new(issuer, client_id, secret, redirect_uri, scope: "openid email pro
 
 send_to_sign_in(env, client) # Nil | OidcError | Cancelled
 signed_in(env, client)       # Identity | OidcError | Cancelled
+send_to_sign_out(env, client, back_to, id_token = nil) # Nil | OidcError | Cancelled
 client.userinfo(who)         # Hash(String, Any) | OidcError | Cancelled
+client.sign_out_url(back_to, id_token = nil) # String, or nil where there is none | OidcError | Cancelled
 ```
+
+- `domain` is one domain or an array of them.
 
 - `prompt: "select_account"` lets the user choose the account each time.
 - Make a client once, when the program starts. All cores may use it at once, and it remembers the provider's keys for an hour.
@@ -231,7 +258,28 @@ Keep the ticket where only that browser has it and nobody can read it, and forge
 ### Not here
 
 - Providers with OAuth 2.0 alone, such as GitHub: they give no id_token
-- Refresh tokens, signing out at the provider, encrypted tokens, clients without a secret (mobile apps)
+- Refresh tokens, encrypted tokens, clients without a secret (mobile apps)
+- Being told by the provider that the user has signed out there (back-channel logout)
+
+## Next to others
+
+What each does by itself, and what it leaves to you. Read from their source code in December 2026; nothing was measured side by side.
+
+| | iyi-oidc 0.2 | [openid-client](https://github.com/panva/openid-client) 6.9 (Node) | [go-oidc](https://github.com/coreos/go-oidc) 3 (Go) | [Authlib](https://github.com/authlib/authlib) 1.10 (Python) | [omniauth_openid_connect](https://github.com/omniauth/omniauth_openid_connect) 0.9 (Ruby) |
+|---|---|---|---|---|---|
+| `state` and `nonce` | Made and checked | You make them, it checks | You make and check them | Made and checked | Made and checked |
+| PKCE | Always | You add it | You add it, with `x/oauth2` | A setting | A setting |
+| Signature of the id_token | Always checked | A setting¹ | Checked | Checked | Checked |
+| Signing out at the provider | Yes | Yes | You build it | Yes | Yes |
+| Refresh tokens | No | Yes | With `x/oauth2` | Yes | Hands you the token |
+| PAR, DPoP, CIBA | No | Yes | No | No | No |
+| Certified by the OpenID Foundation | No | Yes | – | – | – |
+
+¹ OpenID Connect allows this where the token comes straight from the provider over HTTPS, as it does here.
+
+"–": not looked up for certain.
+
+The others have years of use behind them, and this one has not. What it offers is that a sign-in needs two routes and no decisions about security: there is nothing to switch on, and nothing to forget.
 
 ## Tests
 
@@ -240,6 +288,6 @@ iyi test test/
 cd interop && npm install && node check.mjs
 ```
 
-The first has a provider that lies in every way there is a check for. The second signs in at [oidc-provider](https://github.com/panva/node-oidc-provider), a certified one, with all nine signatures.
+The first has a provider that lies in every way there is a check for. The second signs in at [oidc-provider](https://github.com/panva/node-oidc-provider), a certified one, with all nine signatures, and signs out there.
 
 Needs iyi 0.22 and iyi-web 0.7 or later. Apache-2.0.
