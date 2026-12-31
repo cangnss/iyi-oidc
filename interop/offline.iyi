@@ -1,0 +1,63 @@
+# For check.mjs: a site that keeps the refresh token, sealed, and uses it.
+module interop/offline
+
+import std/mutex::{Mutex}
+import std/text
+import web/iyi_web/dsl::*
+import web/iyi_web/session::{SessionHandler}
+import client::{Identity, OidcClient, OidcError, Tokens}
+import iyi_web::{send_to_sign_in, signed_in}
+import storage::{Vault}
+
+ISSUER   = Program.env("ISSUER").to_s
+PROVIDER = OidcClient.new(ISSUER, Program.env("GOOGLE_ID").to_s, Program.env("GOOGLE_SECRET").to_s, "http://localhost:3000/callback", offline: true)
+VAULT    = Vault.new("only for the test, 32 bytes or more")
+ROW      = Mutex.new { "" }
+
+def saved : String
+  VAULT.open(ROW.get { |it| it }.as(String), "#{ISSUER} ada") || ""
+end
+
+def save(token : String?) : Nil
+  sealed = VAULT.seal(token || "", "#{ISSUER} ada")
+  ROW.update { |_| sealed }
+  nil
+end
+
+def said(answer : Tokens | OidcError | Cancelled) : String
+  case answer
+  in Tokens    then answer.refresh_token || "none"
+  in OidcError then "#{answer.kind} #{answer.code}"
+  in Cancelled then "cancelled"
+  end
+end
+
+use SessionHandler.new("only for the test, 32 bytes or more")
+
+get("/") { "up" }
+get("/sign-in") { |env| send_to_sign_in(env, PROVIDER); nil }
+
+get "/callback" do |env|
+  who = signed_in(env, PROVIDER)
+  next env.halt(401, "no") unless who.is_a?(Identity)
+  save(who.tokens.refresh_token)
+  "#{!who.tokens.refresh_token.nil?} #{who.tokens.allows?("offline_access")} #{who.tokens.expires_soon?}"
+end
+
+# Five at once, as five tabs would.
+get "/refresh" do
+  token = saved
+  answers = Array.new(5) { "" }
+  group do |g|
+    5.times { |i| g.spawn(unit: :same) { answers[i] = said(PROVIDER.refresh(token, ISSUER, "ada")) } }
+  end
+  save(answers[0]) if !answers[0].includes?(" ")
+  answers.uniq.map { |one| one == token ? "same" : one.includes?(" ") ? one : "new" }.join(",")
+end
+
+get "/revoke" do
+  "#{PROVIDER.revoke(saved)} #{said(PROVIDER.refresh(saved, ISSUER, "ada"))}"
+end
+
+host "127.0.0.1"
+run

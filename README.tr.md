@@ -12,6 +12,7 @@
 - [Kim girdi?](#kim-girdi)
 - [Yalnızca tanıdıklarını içeri almak](#yalnızca-tanıdıklarını-içeri-almak)
 - [Çıkış](#çıkış)
+- [Servisin API'sini kullanmak](#servisin-apisini-kullanmak)
 - [Hata olursa](#hata-olursa)
 - [Yayına alırken](#yayına-alırken)
 - [Başvuru](#başvuru)
@@ -186,13 +187,77 @@ end
 - **Google'da böyle bir çıkış yok.** Tarayıcı doğrudan üçüncü değerdeki adrese gider, Google hesabı açık kalır. Ortak bilgisayarlarda istemciye `prompt: "select_account"` ekle ki kimse hesap seçmeden giremesin.
 - Okta gibi bazı servisler, kullanıcının girerken aldığı kimliği de görmek ister. Bazıları da onu görünce daha az soru sorar. Girişte `who.id_token` değerini sakla ve dördüncü değer olarak ver: `send_to_sign_out(env, OKTA, "#{SITE}/", session(env)["id_token"]?)`. Boyuna dikkat et: iyi-web'in oturum çerezi 4 KB alır, aşılırsa hata verir. İçinde çok grup yazan bir kimlik bundan uzun olabilir, o zaman veritabanında sakla. Tarayıcı bu kimliği adresin içinde taşır, yani geçmişte ve servisin kayıtlarında, içindeki ad ve e-posta ile birlikte görünebilir: servis istemiyorsa verme. Başka bir servisin kimliği hiçbir zaman gönderilmez.
 
+## Servisin API'sini kullanmak
+
+Giriş için bunların hiçbiri gerekmez. Kullanıcı sitede değilken onun adına serviste bir iş yapmak içindir, örneğin takvimine yazmak. Bunun için verilen erişim anahtarı yaklaşık bir saatte biter. `offline: true` ile bir de **yenileme anahtarı** (refresh token) gelir, yenileri onunla alınır.
+
+Bunun için ayrı bir istemci ve kendine ait iki yol kullan, kullanıcıyı "Takvimimi bağla" düğmesine basınca oraya gönder. Servisin izin sayfası her seferinde açılır, bunu her girişte görmek kimsenin hoşuna gitmez.
+
+```iyi
+import oidc/client::{Identity, OidcClient, OidcError, OidcKind, Tokens}
+import oidc/storage::{Vault}
+
+CALENDAR = OidcClient.google(setting("GOOGLE_ID"), setting("GOOGLE_SECRET"), "#{SITE}/calendar/callback",
+  scope: "openid https://www.googleapis.com/auth/calendar.events", offline: true)
+VAULT = Vault.new(setting("VAULT_SECRET")) # openssl rand -hex 32
+
+# `signed_in(env, CALENDAR)` sonrasında: veritabanına yazılacak olan.
+def seal(who : Identity) : String?
+  token = who.tokens.refresh_token
+  token.nil? ? nil : VAULT.seal(token, "#{who.issuer} #{who.subject}")
+end
+
+# Takvim her kullanılacağında.
+def access_token(issuer : String, subject : String) : String?
+  sealed = load_token(issuer, subject)
+  return nil if sealed.nil?
+  token = VAULT.open(sealed, "#{issuer} #{subject}")
+  return nil if token.nil?
+  tokens = CALENDAR.refresh(token, issuer, subject)
+  case tokens
+  in Tokens
+    fresh = tokens.refresh_token || token
+    # Her şeyden önce: eskisi artık geçersiz olabilir.
+    replace_token(issuer, subject, sealed, VAULT.seal(fresh, "#{issuer} #{subject}")) if fresh != token
+    tokens.access_token
+  in OidcError
+    # Yalnızca bu, anahtarın bittiğini söyler: kullanıcı yeniden bağlasın.
+    forget_token(issuer, subject, sealed) if tokens.kind == OidcKind::Refused
+    nil
+  in Cancelled
+    nil
+  end
+end
+```
+
+`load_token`, `replace_token` ve `forget_token` senin yazacağın işlevler. Son ikisi satırı yalnızca hâlâ eski değeri taşıyorsa değiştirsin (`update ... where token = :sealed`). Yoksa yavaş kalan bir istek yeni anahtarın üstüne eskisini yazabilir ya da kullanıcının az önce kestiği bağlantıyı geri getirebilir.
+
+Neler ters gidebilir, ne yapılıyor?
+
+| | |
+|---|---|
+| İki istek aynı anda yeniler, servis ikincisini hırsız sanır | Bu programdan tek istek çıkar, bir dakika içinde gelen diğerleri onun cevabını alır. **Birden fazla program ya da sunucu varsa bunu bilemez:** orada veritabanında kilit kullan |
+| Servise kısa süre ulaşılamaz | `Refused` değil `Provider` gelir: anahtarı sakla, sonra dene |
+| Servis ya da kullanıcı izni geri alır | `Refused` gelir: anahtarı sil |
+| Veritabanı çalınır | `Vault` AES-256-GCM ile şifreler. Gizli anahtarını veritabanına ve yedeklerine koyma |
+| Şifreli anahtar başka kullanıcının satırına kopyalanır | Orada açılmaz |
+| `VAULT_SECRET` değişir | `Vault.new(yeni, [eski])` eskileri de açar |
+| Cevap başka bir kullanıcı ya da servis hakkındadır | Kabul edilmez |
+| Kullanıcı istenenden azına izin verir | `who.tokens.allows?("https://www.googleapis.com/auth/calendar.events")` yanlış olur |
+| Servis cevap verdikten sonra bağlantı kopar | Bunun çaresi yok: her anahtarı bir kez kabul eden bir serviste kullanıcı yeniden bağlamalı |
+
+- **Bağlantıyı kesmek:** `CALENDAR.revoke(token)` çağır ve satırı sil. Serviste bu özellik yoksa (Microsoft) yanlış döner, o zaman izni yalnızca kullanıcı kendi hesabından kaldırabilir.
+- Yenileme anahtarını oturuma, sayfaya ya da kayıtlara asla koyma.
+- `refresh` her seferinde servise sorar. Erişim anahtarını sık kullanıyorsan, `tokens.expires_soon?` yanlış olduğu sürece bellekte tut.
+- Google'da ilgili API'yi konsoldan açman gerekir. Uygulama deneme aşamasındayken yenileme anahtarları bir haftada biter.
+
 ## Hata olursa
 
 Hata bir değerdir: `OidcError`. Kayıtların için bir `message` (sayfada gösterme, bazı sözcükleri herhangi birinden gelebilir), bir `kind` ve servis verdiyse onun kendi `code` değeri ("access_denied") vardır:
 
 | `kind` | Ne oldu? | Ne yapmalı? |
 |---|---|---|
-| `Refused` | Kullanıcı vazgeçti ya da `domain` dışından | Giriş sayfasına dön |
+| `Refused` | Kullanıcı vazgeçti ya da `domain` dışından; `refresh` için: anahtar bitmiş | Giriş sayfasına dön |
 | `Mismatch` | Çok geç kaldı, ikinci kez kullanıldı ya da başka tarayıcıda başladı | Baştan başlat |
 | `Provider` | Servise ulaşılamıyor ya da kodu kabul etmedi | Sonra dene, mesaja bak |
 | `Token` | Kullanıcı hakkında söylediği geçerli değil | Mesaja bak, çoğu zaman saattir |
@@ -219,15 +284,19 @@ En sık görülenler:
 ## Başvuru
 
 ```iyi
-OidcClient.google(client_id, secret, redirect_uri, domain: nil, prompt: nil)
-OidcClient.microsoft(client_id, secret, redirect_uri, tenant, prompt: nil)
-OidcClient.new(issuer, client_id, secret, redirect_uri, scope: "openid email profile", domain: nil, prompt: nil, timeout_ms: 10000, keep_s: 3600)
+OidcClient.google(client_id, secret, redirect_uri, domain: nil, prompt: nil, scope: "openid email profile", offline: false)
+OidcClient.microsoft(client_id, secret, redirect_uri, tenant, prompt: nil, scope: "openid email profile", offline: false)
+OidcClient.new(issuer, client_id, secret, redirect_uri, scope: "openid email profile", domain: nil, prompt: nil, timeout_ms: 10000, keep_s: 3600, offline: false)
 
 send_to_sign_in(env, client) # Nil | OidcError | Cancelled
 signed_in(env, client)       # Identity | OidcError | Cancelled
 send_to_sign_out(env, client, back_to, id_token = nil) # Nil | OidcError | Cancelled
 client.userinfo(who)         # Hash(String, Any) | OidcError | Cancelled
 client.sign_out_url(back_to, id_token = nil) # String, yoksa nil | OidcError | Cancelled
+client.refresh(refresh_token, issuer, subject) # Tokens | OidcError | Cancelled
+client.revoke(refresh_token)                   # Bool | OidcError | Cancelled
+who.tokens                   # access_token, refresh_token, expires_at, scope, expires_soon?(seconds = 60), allows?(scope)
+Vault.new(secret, old_secrets = []) # seal(text, owner) : String, open(sealed, owner) : String?
 ```
 
 - `domain` tek bir alan adı ya da alan adlarından oluşan bir dizidir.
@@ -258,20 +327,20 @@ Bileti yalnızca o tarayıcının taşıdığı ve kimsenin okuyamadığı bir y
 ### Yok
 
 - GitHub gibi yalnızca OAuth 2.0 kullanan servisler: imzalı kimlik vermezler
-- Yenileme anahtarları, şifreli kimlikler, gizli anahtarı olmayan istemciler (mobil uygulamalar)
+- Şifreli kimlikler, gizli anahtarı olmayan istemciler (mobil uygulamalar)
 - Kullanıcı serviste çıkınca servisin siteye haber vermesi (back-channel logout)
 
 ## Diğer paketlerle karşılaştırma
 
 Hangisi neyi kendisi yapıyor, neyi sana bırakıyor? Aralık 2026'da kaynak kodlarından okundu, yan yana ölçüm yapılmadı.
 
-| | iyi-oidc 0.2 | [openid-client](https://github.com/panva/openid-client) 6.9 (Node) | [go-oidc](https://github.com/coreos/go-oidc) 3 (Go) | [Authlib](https://github.com/authlib/authlib) 1.10 (Python) | [omniauth_openid_connect](https://github.com/omniauth/omniauth_openid_connect) 0.9 (Ruby) |
+| | iyi-oidc 0.3 | [openid-client](https://github.com/panva/openid-client) 6.9 (Node) | [go-oidc](https://github.com/coreos/go-oidc) 3 (Go) | [Authlib](https://github.com/authlib/authlib) 1.10 (Python) | [omniauth_openid_connect](https://github.com/omniauth/omniauth_openid_connect) 0.9 (Ruby) |
 |---|---|---|---|---|---|
 | `state` ve `nonce` | Üretir ve denetler | Sen üretirsin, o denetler | Sen üretir ve denetlersin | Üretir ve denetler | Üretir ve denetler |
 | PKCE | Her zaman | Sen eklersin | `x/oauth2` ile sen eklersin | Ayarla | Ayarla |
 | Kimliğin imzası | Her zaman denetlenir | Ayarla¹ | Denetlenir | Denetlenir | Denetlenir |
 | Serviste çıkış | Var | Var | Sen yazarsın | Var | Var |
-| Yenileme anahtarı | Yok | Var | `x/oauth2` ile | Var | Anahtarı sana verir |
+| Yenileme anahtarı | Var | Var | `x/oauth2` ile | Var | Anahtarı sana verir |
 | PAR, DPoP, CIBA | Yok | Var | Yok | Yok | Yok |
 | OpenID Foundation sertifikası | Yok | Var | – | – | – |
 
@@ -288,6 +357,6 @@ iyi test test/
 cd interop && npm install && node check.mjs
 ```
 
-İlkinde, denetlenen her konuda yalan söyleyen sahte bir servis var. İkincisi OpenID sertifikalı [oidc-provider](https://github.com/panva/node-oidc-provider) sunucusuna dokuz imza türüyle giriş yapar ve oradan çıkar.
+İlkinde, denetlenen her konuda yalan söyleyen sahte bir servis var. İkincisi OpenID sertifikalı [oidc-provider](https://github.com/panva/node-oidc-provider) sunucusuna dokuz imza türüyle giriş yapar oradan çıkar ve her anahtarı yalnızca bir kez kabul eden bir sunucuda yenileme yapar.
 
 iyi 0.22 ve iyi-web 0.7 ya da yenisi gerekir. Apache-2.0.

@@ -1,0 +1,71 @@
+# Seals what a stolen copy of the database must not give away, such as refresh
+# tokens: AES-256-GCM with a key that only the program has.
+#
+#     VAULT = Vault.new(setting("VAULT_SECRET"))   # openssl rand -hex 32
+#
+#     owner  = "#{who.issuer} #{who.subject}"
+#     sealed = VAULT.seal(token, owner)            # into the database
+#     token  = VAULT.open(sealed, owner)           # nil if it is not good
+#
+# What is sealed for one owner does not open for another, so a row copied onto
+# somebody else's is worth nothing.
+module storage
+
+import std/aead::{AesGcm}
+import std/base64::{Base64}
+import std/crypto::{HKDF}
+import std/digest::{SHA256}
+import std/list::{List}
+import std/random::{Random}
+import std/text
+import signing::{bytes, coded}
+
+NONCE = 12
+TAG   = 16
+MARK  = "v1."
+
+pub class Vault
+  @keys : List(List(UInt8))
+
+  # *secret* is 32 random bytes or more. What was sealed with one of
+  # *old_secrets* still opens: put the last one there when it changes.
+  def initialize(secret : String, old_secrets : Array(String) = [] of String)
+    keys = [secret].concat(old_secrets).map do |one|
+      raise "Vault: a secret must be at least 32 bytes, not #{one.bytesize}: use `openssl rand -hex 32`" if one.bytesize < 32
+      List.new(HKDF.derive(SHA256, one, "iyi-oidc/vault", "AES-256-GCM", 32))
+    end
+    @keys = List.new(keys)
+  end
+
+  def seal(text : String, owner : String) : String
+    nonce = Random::Secure.random_bytes(NONCE)
+    sealed = AesGcm.new(@keys[0].to_a).seal(nonce, text, "#{MARK}#{owner}")
+    "#{MARK}#{coded(nonce)}.#{coded(sealed.bytes)}"
+  end
+
+  # Nil when it was changed, is another owner's, or was sealed with a secret
+  # that is not here.
+  def open(sealed : String, owner : String) : String?
+    parts = sealed.split(".")
+    return nil if parts.size != 3 || "#{parts[0]}." != MARK
+    nonce = bytes(parts[1])
+    body = bytes(parts[2])
+    return nil if nonce.nil? || body.nil? || nonce.size != NONCE || body.size < TAG
+    index = 0
+    while index < @keys.size
+      text = AesGcm.new(@keys[index].to_a).open(nonce, body, "#{MARK}#{owner}")
+      return text if text.is_a?(String)
+      index += 1
+    end
+    nil
+  end
+
+  # The secret stays out of logs.
+  def to_s : String
+    "Vault(...)"
+  end
+
+  def inspect : String
+    to_s
+  end
+end

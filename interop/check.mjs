@@ -12,7 +12,9 @@ import Provider from "oidc-provider";
 
 const APP = "http://localhost:3000", PORT = 4400, issuer = `http://localhost:${PORT}`;
 const program = join(mkdtempSync(join(tmpdir(), "oidc-")), "site");
-execFileSync("iyi", ["build", "-o", program, "examples/site.iyi"], { cwd: "..", stdio: ["ignore", "ignore", "inherit"] });
+const build = (to, from) => execFileSync("iyi", ["build", "-o", to, from], { cwd: "..", stdio: ["ignore", "ignore", "inherit"] });
+build(program, "examples/site.iyi");
+build(`${program}-offline`, "interop/offline.iyi");
 
 const jwk = (type, options, more) => ({ ...generateKeyPairSync(type, options).privateKey.export({ format: "jwk" }), use: "sig", ...more });
 const keys = [jwk("rsa", { modulusLength: 2048 }, { kid: "rsa" }), jwk("ec", { namedCurve: "P-256" }, { kid: "p256" }), jwk("ec", { namedCurve: "P-384" }, { kid: "p384" }), jwk("ec", { namedCurve: "P-521" }, { kid: "p521" })];
@@ -41,10 +43,12 @@ async function asked(browser) {
   return !at.to;
 }
 
-async function round(alg, method, deny, leave) {
+async function round(alg, method, deny, leave, offline) {
   const provider = new Provider(issuer, {
-    clients: [{ client_id: "app:1", client_secret: "s3cret&+ %:x", redirect_uris: [`${APP}/callback`], post_logout_redirect_uris: [`${APP}/`], id_token_signed_response_alg: alg, token_endpoint_auth_method: method, response_types: ["code"], grant_types: ["authorization_code"] }],
-    clientAuthMethods: [method],
+    clients: [{ client_id: "app:1", client_secret: "s3cret&+ %:x", redirect_uris: [`${APP}/callback`], post_logout_redirect_uris: [`${APP}/`], id_token_signed_response_alg: alg, token_endpoint_auth_method: method, response_types: ["code"], grant_types: ["authorization_code", "refresh_token"] }],
+    clientAuthMethods: [method], features: { revocation: { enabled: true } },
+    // Each is good for one time, and one that comes back ends the whole grant.
+    rotateRefreshToken: true,
     jwks: { keys }, cookies: { keys: ["for the test"] }, conformIdTokenClaims: false,
     enabledJWA: { idTokenSigningAlgValues: ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"] },
     claims: { openid: ["sub"], email: ["email", "email_verified"], profile: ["name"] },
@@ -52,7 +56,7 @@ async function round(alg, method, deny, leave) {
     findAccount: (_, id) => ({ accountId: id, claims: () => ({ sub: id, email: "ada@example.com", email_verified: true, name: "Ada <Şahin>" }) }),
   });
   const server = createServer(provider.callback()).listen(PORT);
-  const site = spawn(program, [], { env: { ...process.env, ISSUER: issuer, GOOGLE_ID: "app:1", GOOGLE_SECRET: "s3cret&+ %:x" }, stdio: "ignore" });
+  const site = spawn(offline ? `${program}-offline` : program, [], { env: { ...process.env, ISSUER: issuer, GOOGLE_ID: "app:1", GOOGLE_SECRET: "s3cret&+ %:x" }, stdio: "ignore" });
   try {
     for (let i = 0; i < 100; i++) { try { await fetch(APP); break; } catch { await wait(100); } }
     const ada = new Browser();
@@ -68,6 +72,14 @@ async function round(alg, method, deny, leave) {
     }
     const back = await ada.go(at.to);
     if (deny) return back.status === 401 ? null : `answered ${back.status}`;
+    if (offline) {
+      const steps = [["", back.body, "true true false"], ["/refresh", 0, "new"], ["/refresh", 0, "new"], ["/refresh", 0, "new"], ["/revoke", 0, "true Refused invalid_grant"]];
+      for (const [path, seen, wanted] of steps) {
+        const got = seen || (await ada.go(APP + path)).body;
+        if (got !== wanted) return `${path || "sign-in"} said ${got}`;
+      }
+      return null;
+    }
     if (back.status !== 303) return `callback answered ${back.status}: ${back.body}`;
     const home = await ada.go(APP);
     if (!home.body.includes("Signed in: Ada &lt;Şahin&gt;")) return `home says ${home.body}`;
@@ -101,4 +113,5 @@ for (const alg of ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256"
 say("client_secret_post", await round("RS256", "client_secret_post"));
 say("the user says no", await round("RS256", "client_secret_basic", true));
 say("signing out there too", await round("RS256", "client_secret_basic", false, true));
+say("refreshing, five at once, and revoking", await round("RS256", "client_secret_basic", false, false, true));
 process.exit(bad ? 1 : 0);

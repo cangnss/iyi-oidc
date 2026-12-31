@@ -1,0 +1,215 @@
+# Refresh tokens, and what goes wrong with them.
+module test/refresh_test
+
+import std/text
+import std/time::{Time}
+import std/uri::{Params, URI}
+import client::{Identity, OidcClient, OidcError, OidcKind, Ticket, Tokens}
+import test/provider::{FakeProvider, with_provider}
+import storage::{Vault}
+
+def app(fake : FakeProvider, domain : String? = nil) : OidcClient
+  OidcClient.new(fake.url, "app-1", "s3cret", "http://localhost:3000/callback", domain: domain, timeout_ms: 1000, offline: true)
+end
+
+def again(client : OidcClient, fake : FakeProvider, token : String = "rt-1") : Tokens | OidcError
+  client.refresh(token, fake.url, "user-1").as(Tokens | OidcError)
+end
+
+def refused(answer, kind : OidcKind, words : String) : Bool
+  return false unless answer.is_a?(OidcError)
+  puts "#{answer.kind}: #{answer.message}" unless answer.kind == kind && answer.message.includes?(words)
+  answer.kind == kind && answer.message.includes?(words)
+end
+
+def asked(client : OidcClient) : Params
+  URI.parse(client.start.as(Ticket).url).as(URI).query_params
+end
+
+test "what is asked for" do
+  with_provider do |fake|
+    plain = asked(OidcClient.new(fake.url, "app-1", "s", "http://localhost:3000/callback", prompt: "login"))
+    assert plain["scope"] == "openid email profile"
+    assert plain["prompt"] == "login"
+    assert plain["access_type"]?.nil?
+    away = asked(app(fake))
+    assert away["scope"] == "openid email profile offline_access"
+    assert away["prompt"] == "consent"
+    [{"select_account", "select_account consent"}, {"consent", "consent"}, {"none", "none"}].each do |prompt, sent|
+      assert asked(OidcClient.new(fake.url, "app-1", "s", "http://localhost:3000/callback", scope: "openid offline_access", prompt: prompt, offline: true))["prompt"] == sent
+    end
+  end
+end
+
+test "the tokens that come with a sign-in" do
+  with_provider do |fake|
+    fake.token_answer = nil
+    client = app(fake)
+    ticket = client.start.as(Ticket)
+    query = fake.visit(ticket.url)
+    fake.token_answer = %({"access_token":"at-1","refresh_token":"rt-1","expires_in":3600,"scope":"openid email","id_token":"#{fake.id_token}"})
+    tokens = client.finish(ticket, query).as(Identity).tokens
+    assert tokens.access_token == "at-1"
+    assert tokens.refresh_token == "rt-1"
+    assert !tokens.expires_soon?
+    assert tokens.expires_soon?(3601)
+    assert tokens.allows?("email")
+    # The user took that one off the list.
+    assert !tokens.allows?("calendar")
+    assert !"#{tokens} #{tokens.inspect}".includes?("t-1")
+  end
+end
+
+test "a new token for an old one" do
+  with_provider do |fake|
+    client = app(fake)
+    first = again(client, fake).as(Tokens)
+    assert first.access_token == "at-2"
+    assert first.refresh_token == "rt-2"
+    assert !first.expires_soon?
+    assert fake.form["refresh_token"] == "rt-1"
+    assert !fake.authorization.nil?
+    assert again(client, fake, "rt-2").as(Tokens).refresh_token == "rt-3"
+  end
+end
+
+test "the old one stays where no new one comes" do
+  with_provider do |fake|
+    fake.rotates = false
+    fake.refresh_id_token = false
+    assert again(app(fake), fake).as(Tokens).refresh_token == "rt-1"
+  end
+end
+
+test "twenty at once are one to the provider" do
+  with_provider do |fake|
+    fake.refresh_ms = 100
+    client = app(fake)
+    answers = Array.new(20) { nil.as(Tokens | OidcError | Cancelled | Nil) }
+    group do |g|
+      20.times { |i| g.spawn(unit: :same) { answers[i] = client.refresh("rt-1", fake.url, "user-1") } }
+    end
+    assert answers.all? { |one| one.is_a?(Tokens) && one.refresh_token == "rt-2" }
+    assert fake.refreshes == 1
+    # A late one too.
+    assert again(client, fake).as(Tokens).refresh_token == "rt-2"
+    assert fake.refreshes == 1
+    assert fake.current == "rt-2"
+  end
+end
+
+test "a token of somebody else's is not answered from memory" do
+  with_provider do |fake|
+    client = app(fake)
+    assert again(client, fake).is_a?(Tokens)
+    assert client.refresh("rt-1", fake.url, "user-2").is_a?(OidcError)
+  end
+end
+
+test "gone for good, or only away" do
+  with_provider do |fake|
+    fake.current = "other"
+    answer = again(app(fake), fake)
+    assert refused(answer, OidcKind::Refused, "not good")
+    assert answer.as(OidcError).code == "invalid_grant"
+  end
+  # Nobody's token may be thrown away for these.
+  [{500, "busy"}, {503, %({"error":"temporarily_unavailable"})}, {401, %({"error":"invalid_client"})}, {429, "slow down"}, {200, "<html>"}, {200, "{}"}, {200, %({"access_token":""})}].each do |status, body|
+    with_provider do |fake|
+      fake.token_status = status
+      fake.refresh_answer = body
+      assert refused(again(app(fake), fake), OidcKind::Provider, "")
+    end
+  end
+  away = OidcClient.new("http://127.0.0.1:1", "app-1", "s", "http://localhost:3000/callback", offline: true)
+  assert refused(away.refresh("rt-1", "http://127.0.0.1:1", "user-1"), OidcKind::Provider, "cannot be reached")
+end
+
+test "a token is not spent while the answer could not be checked" do
+  with_provider do |fake|
+    fake.keys_down = true
+    assert refused(again(app(fake), fake), OidcKind::Provider, "500")
+    assert fake.refreshes == 0
+    assert fake.current == "rt-1"
+  end
+end
+
+test "the answer is about the same user, from the same provider" do
+  [{"sub", %("user-2"), "another user"}, {"aud", %("app-2"), "another application"}, {"iss", %("https://evil.example"), "it is from"}, {"exp", "1000", "expired"}].each do |name, value, words|
+    with_provider do |fake|
+      fake.claims[name] = value
+      assert refused(again(app(fake), fake), OidcKind::Token, words)
+    end
+  end
+  with_provider do |fake|
+    fake.header = %({"alg":"none"})
+    assert refused(again(app(fake), fake), OidcKind::Token, "signed with")
+  end
+end
+
+test "who has left the company is out" do
+  with_provider do |fake|
+    fake.claims["hd"] = %("other.com")
+    assert refused(again(app(fake, "company.com"), fake), OidcKind::Refused, "only accounts of")
+  end
+  with_provider do |fake|
+    fake.claims["hd"] = %("company.com")
+    assert again(app(fake, "company.com"), fake).is_a?(Tokens)
+  end
+  # It need not be said again.
+  with_provider { |fake| assert again(app(fake, "company.com"), fake).is_a?(Tokens) }
+end
+
+test "a token goes only to the provider that gave it" do
+  with_provider do |fake|
+    client = app(fake)
+    ["https://accounts.google.com", "", "#{fake.url}/", "https://login.microsoftonline.com/x/v2.0"].each do |issuer|
+      assert refused(client.refresh("rt-1", issuer, "user-1"), OidcKind::Setup, "not of this provider")
+    end
+    assert refused(client.refresh("", fake.url, "user-1"), OidcKind::Setup, "no refresh token")
+    assert !fake.asked.includes?("/token")
+  end
+end
+
+test "disconnecting" do
+  with_provider do |fake|
+    assert app(fake).revoke("rt-1") == false
+  end
+  with_provider do |fake|
+    fake.metadata = %(,"revocation_endpoint":"#{fake.url}/revoke")
+    client = app(fake)
+    assert again(client, fake).as(Tokens).refresh_token == "rt-2"
+    assert client.revoke("rt-2") == true
+    assert fake.form["token_type_hint"] == "refresh_token"
+    assert fake.current == ""
+    # Gone already is as good, and nothing is answered from memory any more.
+    assert client.revoke("rt-2") == true
+    assert again(client, fake).is_a?(OidcError)
+  end
+end
+
+test "sealed for the database" do
+  secret = "0123456789abcdef0123456789abcdef"
+  vault = Vault.new(secret)
+  sealed = vault.seal("rt-1 ğ", "https://a.example user-1")
+  assert !sealed.includes?("rt-1")
+  assert sealed != vault.seal("rt-1 ğ", "https://a.example user-1")
+  assert vault.open(sealed, "https://a.example user-1") == "rt-1 ğ"
+  # A row copied onto somebody else's.
+  assert vault.open(sealed, "https://a.example user-2").nil?
+  # Any one character changed, or cut off.
+  sealed.size.times do |i|
+    other = sealed[i] == 'A' ? 'B' : 'A'
+    # The last one of a part has bits that say nothing.
+    next if i == sealed.size - 1
+    changed = "#{sealed[0, i]}#{other}#{sealed[i + 1, sealed.size]}"
+    assert vault.open(changed, "https://a.example user-1").nil?
+    assert vault.open(sealed[0, i], "https://a.example user-1").nil?
+  end
+  ["", ".", "..", "v1..", "v1.AAAA.AAAA", "v2#{sealed[2, sealed.size]}", "rt-1"].each { |bad| assert vault.open(bad, "https://a.example user-1").nil? }
+  # The secret was changed.
+  newer = "fedcba9876543210fedcba9876543210"
+  assert Vault.new(newer).open(sealed, "https://a.example user-1").nil?
+  assert Vault.new(newer, [secret]).open(sealed, "https://a.example user-1") == "rt-1 ğ"
+  assert !"#{vault} #{vault.inspect}".includes?(secret)
+end

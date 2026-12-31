@@ -64,6 +64,46 @@ impl Error for OidcError
   end
 end
 
+# What the provider gives for asking it more, in the user's name.
+pub struct Tokens
+  # For the provider's own API, for about an hour.
+  getter access_token : String
+  # For a new one of those, with `refresh`; only from a client that is
+  # `offline`, and where the provider agreed. Whoever has it has what the user
+  # allowed, for months: it goes into the database, sealed (see `Vault`), and
+  # not into a cookie, a page or a log.
+  getter refresh_token : String?
+  # When the access token ends, in Unix seconds, if the provider said so.
+  getter expires_at : Int64?
+  # What the user allowed, if the provider said so: it may be less than was
+  # asked for.
+  getter scope : String?
+
+  def initialize(@access_token : String, @refresh_token : String? = nil, @expires_at : Int64? = nil, @scope : String? = nil)
+  end
+
+  # Whether to refresh before it is used. False when nobody knows.
+  def expires_soon?(seconds : Int32 = 60) : Bool
+    ends = @expires_at
+    !ends.nil? && ends - seconds <= Time.utc.to_unix
+  end
+
+  # Whether the user allowed *name*. True when the provider said nothing, for
+  # then it is all that was asked (RFC 6749, 5.1).
+  def allows?(name : String) : Bool
+    scope = @scope
+    scope.nil? || scope.split(" ").includes?(name)
+  end
+
+  def to_s : String
+    "Tokens(...)"
+  end
+
+  def inspect : String
+    to_s
+  end
+end
+
 # Who signed in.
 pub struct Identity
   # Together these two name the user, and nothing else does: an address can
@@ -84,8 +124,10 @@ pub struct Identity
   # What the provider signed, as it came: for signing out there, with
   # `sign_out_url`. It has the user's name and address in it.
   getter id_token : String
+  # The access token again, with what belongs to it.
+  getter tokens : Tokens
 
-  def initialize(@issuer : String, @subject : String, @email : String?, @email_verified : Bool, @name : String?, @picture : String?, @claims : Hash(String, Any), @access_token : String, @id_token : String = "")
+  def initialize(@issuer : String, @subject : String, @email : String?, @email_verified : Bool, @name : String?, @picture : String?, @claims : Hash(String, Any), @access_token : String, @id_token : String = "", @tokens : Tokens = Tokens.new(""))
   end
 end
 
@@ -111,10 +153,11 @@ struct Provider
   getter keys_url : String
   getter userinfo_url : String?
   getter sign_out_url : String?
+  getter revoke_url : String?
   getter basic_only : Bool
   getter names_issuer : Bool
 
-  def initialize(@issuer : String, @authorize_url : String, @token_url : String, @keys_url : String, @userinfo_url : String?, @sign_out_url : String?, @basic_only : Bool, @names_issuer : Bool)
+  def initialize(@issuer : String, @authorize_url : String, @token_url : String, @keys_url : String, @userinfo_url : String?, @sign_out_url : String?, @revoke_url : String?, @basic_only : Bool, @names_issuer : Bool)
   end
 end
 
@@ -128,7 +171,25 @@ struct Known
   end
 end
 
+# A refresh under way, or one that has just been.
+struct Renewal
+  getter begun_at : Float64
+  # Until when it is remembered.
+  getter until : Float64
+  getter answer : Tokens | OidcError | Nil
+
+  def initialize(@begun_at : Float64, @until : Float64, @answer : Tokens | OidcError | Nil)
+  end
+end
+
+GOOGLE    = "https://accounts.google.com"
 MICROSOFT = "https://login.microsoftonline.com/"
+
+# Whether *code* says that a refresh token is no good any more, and only the
+# user can help.
+def gone?(code : String?) : Bool
+  code == "invalid_grant" || code == "interaction_required" || code == "login_required" || code == "consent_required"
+end
 
 # Whether *issuer*, which a token names, is the provider that calls itself
 # *known*. Microsoft has one for each tenant, and says "{tenantid}" where
@@ -154,6 +215,10 @@ pub class OidcClient
   # How long signing out waits for the provider, in milliseconds: until it is
   # answered, the user is still signed in here.
   HURRY = 2000
+  # How long the answer to a refresh is kept for others who come with the same
+  # token, in seconds; one that failed because the provider was away, shorter.
+  REMEMBER = 60
+  FAILED   =  2
   # The most an answer may be, in bytes.
   MOST = 1048576_i64
 
@@ -170,7 +235,9 @@ pub class OidcClient
   @prompt : String?
   @timeout_ms : Int32
   @keep_s : Int32
+  @offline : Bool
   @kept : Mutex(Hash(String, Known))
+  @renewed : Mutex(Hash(String, Renewal))
 
   # Any provider: *issuer* is its address, as in "https://keycloak.example/realms/main".
   # *redirect_uri* is where the browser comes back to, exactly as the provider
@@ -179,7 +246,9 @@ pub class OidcClient
   # *prompt* is sent along: "select_account" lets the user choose each time.
   # *keep_s* is how long what the provider says of itself, and its keys, are
   # believed before they are asked for again.
-  def initialize(@issuer : String, @client_id : String, @secret : String, @redirect_uri : String, @scope : String = "openid email profile", domain : String | Array(String) | Nil = nil, @prompt : String? = nil, @timeout_ms : Int32 = 10000, @keep_s : Int32 = 3600)
+  # *offline* asks for a refresh token too: for using the provider's API while
+  # the user is away, and for nothing else.
+  def initialize(@issuer : String, @client_id : String, @secret : String, @redirect_uri : String, @scope : String = "openid email profile", domain : String | Array(String) | Nil = nil, @prompt : String? = nil, @timeout_ms : Int32 = 10000, @keep_s : Int32 = 3600, @offline : Bool = false)
     raise "OidcClient: the client id is empty" if @client_id == ""
     raise "OidcClient: the client secret is empty" if @secret == ""
     raise "OidcClient: #{@issuer.inspect} is no https:// address" unless OidcClient.safe?(@issuer)
@@ -199,18 +268,19 @@ pub class OidcClient
     # Google writes them small.
     @domains = domains.join(" ").downcase
     @kept = Mutex.new { {} of String => Known }
+    @renewed = Mutex.new { {} of String => Renewal }
   end
 
-  def self.google(client_id : String, secret : String, redirect_uri : String, domain : String | Array(String) | Nil = nil, prompt : String? = nil) : OidcClient
-    OidcClient.new("https://accounts.google.com", client_id, secret, redirect_uri, domain: domain, prompt: prompt)
+  def self.google(client_id : String, secret : String, redirect_uri : String, domain : String | Array(String) | Nil = nil, prompt : String? = nil, scope : String = "openid email profile", offline : Bool = false) : OidcClient
+    OidcClient.new(GOOGLE, client_id, secret, redirect_uri, scope, domain: domain, prompt: prompt, offline: offline)
   end
 
   # *tenant* is the company's, by its id or its domain, and then only its own
   # people come in. "common" takes everybody's account, "organizations" those
   # of every company and "consumers" the personal ones.
-  def self.microsoft(client_id : String, secret : String, redirect_uri : String, tenant : String, prompt : String? = nil) : OidcClient
+  def self.microsoft(client_id : String, secret : String, redirect_uri : String, tenant : String, prompt : String? = nil, scope : String = "openid email profile", offline : Bool = false) : OidcClient
     raise "OidcClient: #{tenant.inspect} is no tenant" if tenant == "" || !tenant.chars.all? { |char| char.ascii_alphanumeric? || char == '-' || char == '.' }
-    OidcClient.new("#{MICROSOFT}#{tenant}/v2.0", client_id, secret, redirect_uri, prompt: prompt)
+    OidcClient.new("#{MICROSOFT}#{tenant}/v2.0", client_id, secret, redirect_uri, scope, prompt: prompt, offline: offline)
   end
 
   # https://, or http:// to this computer, for trying things out. Not one with
@@ -247,7 +317,7 @@ pub class OidcClient
     asked["response_type"] = "code"
     asked["client_id"] = @client_id
     asked["redirect_uri"] = @redirect_uri
-    asked["scope"] = @scope
+    asked["scope"] = asked_scope
     asked["state"] = state
     asked["nonce"] = nonce
     asked["code_challenge"] = coded(SHA256.digest(verifier))
@@ -255,7 +325,8 @@ pub class OidcClient
     # Only a hint for Google's page, which takes one or "*", any company's;
     # `check` is what keeps the others out.
     asked["hd"] = @domains.includes?(" ") ? "*" : @domains if @domains != ""
-    if prompt = @prompt
+    asked["access_type"] = "offline" if @offline && @issuer == GOOGLE
+    if prompt = asked_prompt
       asked["prompt"] = prompt
     end
     Ticket.new(asking(provider.authorize_url, asked), state, nonce, verifier, Time.utc.to_unix)
@@ -292,7 +363,129 @@ pub class OidcClient
     claims = check(provider, id_token, ticket.nonce)!
     Identity.new(
       text(claims, "iss") || "", text(claims, "sub") || "", text(claims, "email"), verified?(claims),
-      text(claims, "name"), text(claims, "picture"), claims, text(tokens, "access_token") || "", id_token)
+      text(claims, "name"), text(claims, "picture"), claims, text(tokens, "access_token") || "", id_token, given(tokens, nil))
+  end
+
+  # New tokens for a *refresh_token* that was given to the user *subject* of
+  # *issuer*. Save the answer's `refresh_token` in the place of the old one
+  # before anything else is done: many providers take each only once.
+  #
+  # Of the errors only `Refused` means that the token is no good any more: the
+  # user has to come again, and it can be thrown away. After any other keep it
+  # and try later.
+  #
+  # Who comes with the same token at the same time, or up to a minute later,
+  # gets the same answer: a token used twice looks stolen, and some providers
+  # then cut the user off altogether.
+  def refresh(refresh_token : String, issuer : String, subject : String) : Tokens | OidcError | Cancelled
+    return OidcError.new(OidcKind::Setup, "there is no refresh token") if refresh_token == ""
+    provider = provider()!
+    # The token of one provider is nothing to show to another.
+    return OidcError.new(OidcKind::Setup, "this user is not of this provider") unless issued_by?(issuer, provider.issuer, tenant_of(issuer))
+    # The answer has to be checked with these. Were they asked for afterwards
+    # and not there, the old token would be spent and the new one lost.
+    kept(provider.keys_url, "keys", false)!
+    key = coded(SHA256.digest("#{issuer}\n#{subject}\n#{refresh_token}"))
+    # Longer than this none can take: whoever began it is gone.
+    longest = @timeout_ms / 1000.0 * 6 + 5
+    loop do
+      now = Time.monotonic.total_seconds
+      seen = @renewed.get do |all|
+        all.reject_in_place { |_, one| one.until <= now }
+        found = all[key]?
+        all[key] = Renewal.new(now, now + longest, nil) if found.nil?
+        found
+      end
+      return seen if seen.is_a?(Cancelled)
+      break if seen.nil?
+      answer = seen.answer
+      return answer unless answer.nil?
+      sleep(20)!
+    end
+    answer = renew(provider, refresh_token, issuer, subject)
+    if answer.is_a?(Cancelled)
+      @renewed.lock { |all| all.delete(key) }!
+      return answer
+    end
+    now = Time.monotonic.total_seconds
+    lasts = answer.is_a?(OidcError) && answer.kind == OidcKind::Provider ? FAILED : REMEMBER
+    @renewed.lock { |all| all[key] = Renewal.new(now, now + lasts, answer) }!
+    answer
+  end
+
+  # Tells the provider to forget a refresh token, and with it what the user
+  # allowed (RFC 7009): for "disconnect", and before a user is deleted. False
+  # where the provider has no such place, as Microsoft has none.
+  def revoke(refresh_token : String) : Bool | OidcError | Cancelled
+    return OidcError.new(OidcKind::Setup, "there is no refresh token") if refresh_token == ""
+    provider = provider()!
+    url = provider.revoke_url
+    return false if url.nil?
+    @renewed.lock do |all|
+      all.reject_in_place do |_, one|
+        answer = one.answer
+        answer.is_a?(Tokens) && answer.refresh_token == refresh_token
+      end
+    end!
+    form = Params.new
+    form["token"] = refresh_token
+    form["token_type_hint"] = "refresh_token"
+    answer = post(provider, url, form)
+    return answer if answer.is_a?(Cancelled)
+    # One that was gone already is as good.
+    return answer if answer.is_a?(OidcError) && answer.code != "invalid_token"
+    true
+  end
+
+  private def renew(provider : Provider, refresh_token : String, issuer : String, subject : String) : Tokens | OidcError | Cancelled
+    form = Params.new
+    form["grant_type"] = "refresh_token"
+    form["refresh_token"] = refresh_token
+    body = post(provider, provider.token_url, form)
+    if body.is_a?(OidcError)
+      code = body.code
+      return gone?(code) ? OidcError.new(OidcKind::Refused, body.message, code) : body
+    end
+    return body if body.is_a?(Cancelled)
+    said = parsed(body)!
+    return OidcError.new(OidcKind::Provider, "the provider sent no access token") if (text(said, "access_token") || "") == ""
+    # Not every provider sends one here. If it does, it is about the same user
+    # (OpenID Connect Core, 12.2).
+    if id_token = text(said, "id_token")
+      claims = check(provider, id_token, nil)!
+      return wrong("it is about another user") if text(claims, "sub") != subject || text(claims, "iss") != issuer
+    end
+    given(said, refresh_token)
+  end
+
+  # The tokens in an answer. *before* is the refresh token that stays good
+  # when no new one comes.
+  private def given(said : Hash(String, Any), before : String?) : Tokens
+    fresh = text(said, "refresh_token") || ""
+    lasts = moment(said, "expires_in")
+    ends = lasts.nil? || lasts < 0 ? nil : Time.utc.to_unix + lasts
+    Tokens.new(text(said, "access_token") || "", fresh == "" ? before : fresh, ends, text(said, "scope"))
+  end
+
+  private def asked_scope : String
+    # Google has its own word for it.
+    return @scope if !@offline || @issuer == GOOGLE || @scope.split(" ").includes?("offline_access")
+    "#{@scope} offline_access"
+  end
+
+  # Google gives a refresh token only when the user is asked, and so should
+  # the others (OpenID Connect Core, 11). Microsoft always does, and there
+  # asking could stop users for whom the company has agreed already.
+  private def asked_prompt : String?
+    words = (@prompt || "").split(" ").reject { |word| word == "" }
+    return @prompt if !@offline || @issuer.starts_with?(MICROSOFT) || words.includes?("consent") || words.includes?("none")
+    words << "consent"
+    words.join(" ")
+  end
+
+  # Of a user at Microsoft, whose issuer has it in it.
+  private def tenant_of(issuer : String) : String?
+    issuer.starts_with?(MICROSOFT) ? issuer[MICROSOFT.size, issuer.size - MICROSOFT.size].split("/")[0] : nil
   end
 
   # Where the browser goes to sign out at the provider too (OpenID Connect
@@ -330,8 +523,9 @@ pub class OidcClient
   end
 
   # The claims of *id_token*, when the provider signed it, for this client, for
-  # this sign-in, and lately (OpenID Connect Core, 3.1.3.7).
-  def check(provider : Provider, id_token : String, nonce : String) : Hash(String, Any) | OidcError | Cancelled
+  # this sign-in, and lately (OpenID Connect Core, 3.1.3.7). Without a *nonce*
+  # it came with a refresh, and belongs to no sign-in.
+  def check(provider : Provider, id_token : String, nonce : String?) : Hash(String, Any) | OidcError | Cancelled
     token = read(id_token)
     return wrong("it cannot be read") if token.nil?
     algorithm = text(token.header, "alg") || ""
@@ -359,10 +553,14 @@ pub class OidcClient
     return wrong("it is from the future; is the clock right?") if made - SKEW > now
     from = moment(claims, "nbf")
     return wrong("it is not valid yet; is the clock right?") if from && from - SKEW > now
-    said = text(claims, "nonce") || ""
-    return wrong("it was made for another sign-in") if said == "" || !Subtle.constant_time_compare(said, nonce)
+    unless nonce.nil?
+      said = text(claims, "nonce") || ""
+      return wrong("it was made for another sign-in") if said == "" || !Subtle.constant_time_compare(said, nonce)
+    end
     # The page at Google can be changed to offer other accounts too.
-    if @domains != "" && !@domains.split(" ").includes?(text(claims, "hd") || "")
+    # With a refresh it need not be said again.
+    company = text(claims, "hd")
+    if @domains != "" && !(company.nil? ? nonce.nil? : @domains.split(" ").includes?(company))
       return OidcError.new(OidcKind::Refused, "only accounts of #{@domains.gsub(" ", ", ")} may sign in", "wrong_domain")
     end
     claims
@@ -409,6 +607,11 @@ pub class OidcClient
     form["code"] = code
     form["redirect_uri"] = @redirect_uri
     form["code_verifier"] = verifier
+    parsed(post(provider, provider.token_url, form)!)
+  end
+
+  # Sends *form* with the secret, the way the provider takes it.
+  private def post(provider : Provider, url : String, form : Params) : String | OidcError | Cancelled
     headers = {"Content-Type" => "application/x-www-form-urlencoded", "Accept" => "application/json"}
     if provider.basic_only
       headers["Authorization"] = "Basic #{Base64.encode_secret("#{URI.encode_www_form(@client_id)}:#{URI.encode_www_form(@secret)}")}"
@@ -416,7 +619,7 @@ pub class OidcClient
       form["client_id"] = @client_id
       form["client_secret"] = @secret
     end
-    ask("POST", provider.token_url, headers, form.to_s)
+    fetch("POST", url, headers, form.to_s)
   end
 
   # The provider's own words about where everything is (OpenID Connect
@@ -448,12 +651,14 @@ pub class OidcClient
     info = nil if info && !reachable?(info)
     leave = text(said, "end_session_endpoint")
     leave = nil if leave && !reachable?(leave)
+    forget = text(said, "revocation_endpoint")
+    forget = nil if forget && !reachable?(forget)
     ways = said["token_endpoint_auth_methods_supported"]?
     listed = ways.nil? ? nil : ways.as_a?
     # Basic is what it is when nothing is said (Discovery, 3).
     basic = listed.nil? || listed.none? { |way| way.as_s? == "client_secret_post" }
     names = said["authorization_response_iss_parameter_supported"]?
-    Provider.new(issuer, urls[0], urls[1], urls[2], info, leave, basic, !names.nil? && names.as_bool? == true)
+    Provider.new(issuer, urls[0], urls[1], urls[2], info, leave, forget, basic, !names.nil? && names.as_bool? == true)
   end
 
   # An https:// provider has nothing to do on http://, not even on this

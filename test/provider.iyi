@@ -25,6 +25,14 @@ pub class FakeProvider
   property token_answer : String?
   property token_status : Int32 = 200
   property keys_down : Bool = false
+  # The refresh token that is good, new after each use as the strict ones
+  # have it. One that is used again looks stolen, and ends it all.
+  property current : String = "rt-1"
+  property rotates : Bool = true
+  property refresh_ms : Int32 = 0
+  property refresh_answer : String?
+  property refresh_id_token : Bool = true
+  getter refreshes : Int32 = 0
   # What it was asked.
   getter asked : Array(String) = [] of String
   getter form : Params = Params.new
@@ -69,13 +77,35 @@ pub class FakeProvider
     when "/token"
       @form = Params.parse(request.body)
       @authorization = request.header("Authorization")
+      return refreshed(json) if @form["grant_type"] == "refresh_token"
       Response.new(@token_status, @token_answer || %({"access_token":"at-1","token_type":"Bearer","id_token":"#{id_token}"}), json)
+    when "/revoke"
+      @form = Params.parse(request.body)
+      return Response.new(400, %({"error":"invalid_token"}), json) if @form["token"] != @current
+      @current = ""
+      Response.new(200, "")
     when "/me"
       return Response.new(401) if request.header("Authorization") != "Bearer at-1"
       Response.new(200, %({"sub":"user-1","department":"Üretim"}), json)
     else
       Response.new(404)
     end
+  end
+
+  private def refreshed(json : Hash(String, String)) : Response
+    @refreshes += 1
+    sleep(@refresh_ms) if @refresh_ms > 0
+    if @form["refresh_token"] != @current || @current == ""
+      @current = ""
+      return Response.new(400, %({"error":"invalid_grant","error_description":"the token is not good"}), json)
+    end
+    if told = @refresh_answer
+      return Response.new(@token_status, told, json)
+    end
+    @current = "rt-#{@refreshes + 1}" if @rotates
+    more = @rotates ? %(,"refresh_token":"#{@current}") : ""
+    more += %(,"id_token":"#{id_token}") if @refresh_id_token
+    Response.new(200, %({"access_token":"at-#{@refreshes + 1}","token_type":"Bearer","expires_in":3600#{more}}), json)
   end
 
   def id_token : String

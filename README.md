@@ -12,6 +12,7 @@ Sign in with Google, Microsoft, or any other provider that speaks OpenID Connect
 - [Who signed in](#who-signed-in)
 - [Letting in only those you know](#letting-in-only-those-you-know)
 - [Signing out](#signing-out)
+- [Using the provider's API](#using-the-providers-api)
 - [When it fails](#when-it-fails)
 - [Going live](#going-live)
 - [Reference](#reference)
@@ -186,13 +187,77 @@ end
 - **Google has no such sign-out.** The browser goes straight to the third argument and stays signed in at Google. On shared computers add `prompt: "select_account"` to the client, so that nobody comes in without choosing an account.
 - Some providers want to see the token the user came in with, Okta among them; others ask fewer questions with it. Keep `who.id_token` at sign-in and give it as the fourth argument: `send_to_sign_out(env, OKTA, "#{SITE}/", session(env)["id_token"]?)`. Mind the size: iyi-web's session cookie holds 4 KB and fails above that, and a token with many groups in it can be longer. Then keep it in your database. The browser carries the token in the address, so it can show up in its history and in the provider's logs, with the name and address of the user in it: leave it out where the provider does not need it. A token of another provider is never sent along.
 
+## Using the provider's API
+
+Signing in needs none of this. It is for doing something at the provider in the user's name while they are away, such as writing into their calendar. The access token for that ends after about an hour; with `offline: true` a **refresh token** comes too, which gets new ones.
+
+Make it a client of its own, with its own two routes, and send the user there when they press "Connect my calendar": it shows the provider's page of permissions each time, which nobody wants to see at every sign-in.
+
+```iyi
+import oidc/client::{Identity, OidcClient, OidcError, OidcKind, Tokens}
+import oidc/storage::{Vault}
+
+CALENDAR = OidcClient.google(setting("GOOGLE_ID"), setting("GOOGLE_SECRET"), "#{SITE}/calendar/callback",
+  scope: "openid https://www.googleapis.com/auth/calendar.events", offline: true)
+VAULT = Vault.new(setting("VAULT_SECRET")) # openssl rand -hex 32
+
+# After `signed_in(env, CALENDAR)`: what goes into the database.
+def seal(who : Identity) : String?
+  token = who.tokens.refresh_token
+  token.nil? ? nil : VAULT.seal(token, "#{who.issuer} #{who.subject}")
+end
+
+# Whenever the calendar is to be used.
+def access_token(issuer : String, subject : String) : String?
+  sealed = load_token(issuer, subject)
+  return nil if sealed.nil?
+  token = VAULT.open(sealed, "#{issuer} #{subject}")
+  return nil if token.nil?
+  tokens = CALENDAR.refresh(token, issuer, subject)
+  case tokens
+  in Tokens
+    fresh = tokens.refresh_token || token
+    # Before anything else: the old one may be spent.
+    replace_token(issuer, subject, sealed, VAULT.seal(fresh, "#{issuer} #{subject}")) if fresh != token
+    tokens.access_token
+  in OidcError
+    # Only this one means that it is gone: ask the user to connect again.
+    forget_token(issuer, subject, sealed) if tokens.kind == OidcKind::Refused
+    nil
+  in Cancelled
+    nil
+  end
+end
+```
+
+`load_token`, `replace_token` and `forget_token` are yours. Let the last two change the row only while it still holds the old value (`update ... where token = :sealed`), or a slow request could write an old token over a new one, or bring back one that the user has just disconnected.
+
+What can go wrong, and what is done about it:
+
+| | |
+|---|---|
+| Two requests refresh at once, and the provider takes the second for a thief | Only one goes out from this program; the others, up to a minute later, get its answer. **Between several programs or servers it cannot know:** take a lock in the database there |
+| The provider is away for a moment | `Provider`, not `Refused`: keep the token and try later |
+| The provider changes its mind, or the user has withdrawn the permission | `Refused`: forget the token |
+| The database is stolen | `Vault` seals with AES-256-GCM. Keep its secret out of the database and its backups |
+| A sealed token is copied onto another user's row | It does not open there |
+| `VAULT_SECRET` changes | `Vault.new(new, [old])` still opens the old ones |
+| The answer is about another user, or from another provider | It is refused |
+| The user allowed less than was asked | `who.tokens.allows?("https://www.googleapis.com/auth/calendar.events")` is false |
+| The connection breaks after the provider has answered | Nobody can mend that: with a provider that takes each token once, the user has to connect again |
+
+- **Disconnecting:** `CALENDAR.revoke(token)`, and delete the row. It is false where the provider has no such thing (Microsoft); then only the user can do it, in their account there.
+- Never put a refresh token into the session, onto a page or into a log.
+- `refresh` asks each time: keep the access token in memory while `tokens.expires_soon?` is false if you need it often.
+- At Google, the API has to be switched on in the console, and while the app is in testing refresh tokens end after a week.
+
 ## When it fails
 
 An error is a value, `OidcError`, with a `message` for your log and not for the page (some of its words may come from anybody), a `kind`, and the provider's own `code` where it gave one ("access_denied"):
 
 | `kind` | What happened | What to do |
 |---|---|---|
-| `Refused` | The user said no, or is not of the `domain` | Back to the sign-in page |
+| `Refused` | The user said no, or is not of the `domain`; from `refresh`, the token is gone | Back to the sign-in page |
 | `Mismatch` | Too late, used twice, or begun in another browser | Let them begin again |
 | `Provider` | The provider is away, or refused the code | Try again later; see the message |
 | `Token` | What it said about the user does not hold | Look at the message: often the clock |
@@ -219,15 +284,19 @@ What is seen most often:
 ## Reference
 
 ```iyi
-OidcClient.google(client_id, secret, redirect_uri, domain: nil, prompt: nil)
-OidcClient.microsoft(client_id, secret, redirect_uri, tenant, prompt: nil)
-OidcClient.new(issuer, client_id, secret, redirect_uri, scope: "openid email profile", domain: nil, prompt: nil, timeout_ms: 10000, keep_s: 3600)
+OidcClient.google(client_id, secret, redirect_uri, domain: nil, prompt: nil, scope: "openid email profile", offline: false)
+OidcClient.microsoft(client_id, secret, redirect_uri, tenant, prompt: nil, scope: "openid email profile", offline: false)
+OidcClient.new(issuer, client_id, secret, redirect_uri, scope: "openid email profile", domain: nil, prompt: nil, timeout_ms: 10000, keep_s: 3600, offline: false)
 
 send_to_sign_in(env, client) # Nil | OidcError | Cancelled
 signed_in(env, client)       # Identity | OidcError | Cancelled
 send_to_sign_out(env, client, back_to, id_token = nil) # Nil | OidcError | Cancelled
 client.userinfo(who)         # Hash(String, Any) | OidcError | Cancelled
 client.sign_out_url(back_to, id_token = nil) # String, or nil where there is none | OidcError | Cancelled
+client.refresh(refresh_token, issuer, subject) # Tokens | OidcError | Cancelled
+client.revoke(refresh_token)                   # Bool | OidcError | Cancelled
+who.tokens                   # access_token, refresh_token, expires_at, scope, expires_soon?(seconds = 60), allows?(scope)
+Vault.new(secret, old_secrets = []) # seal(text, owner) : String, open(sealed, owner) : String?
 ```
 
 - `domain` is one domain or an array of them.
@@ -258,20 +327,20 @@ Keep the ticket where only that browser has it and nobody can read it, and forge
 ### Not here
 
 - Providers with OAuth 2.0 alone, such as GitHub: they give no id_token
-- Refresh tokens, encrypted tokens, clients without a secret (mobile apps)
+- Encrypted tokens, clients without a secret (mobile apps)
 - Being told by the provider that the user has signed out there (back-channel logout)
 
 ## Next to others
 
 What each does by itself, and what it leaves to you. Read from their source code in December 2026; nothing was measured side by side.
 
-| | iyi-oidc 0.2 | [openid-client](https://github.com/panva/openid-client) 6.9 (Node) | [go-oidc](https://github.com/coreos/go-oidc) 3 (Go) | [Authlib](https://github.com/authlib/authlib) 1.10 (Python) | [omniauth_openid_connect](https://github.com/omniauth/omniauth_openid_connect) 0.9 (Ruby) |
+| | iyi-oidc 0.3 | [openid-client](https://github.com/panva/openid-client) 6.9 (Node) | [go-oidc](https://github.com/coreos/go-oidc) 3 (Go) | [Authlib](https://github.com/authlib/authlib) 1.10 (Python) | [omniauth_openid_connect](https://github.com/omniauth/omniauth_openid_connect) 0.9 (Ruby) |
 |---|---|---|---|---|---|
 | `state` and `nonce` | Made and checked | You make them, it checks | You make and check them | Made and checked | Made and checked |
 | PKCE | Always | You add it | You add it, with `x/oauth2` | A setting | A setting |
 | Signature of the id_token | Always checked | A setting¹ | Checked | Checked | Checked |
 | Signing out at the provider | Yes | Yes | You build it | Yes | Yes |
-| Refresh tokens | No | Yes | With `x/oauth2` | Yes | Hands you the token |
+| Refresh tokens | Yes | Yes | With `x/oauth2` | Yes | Hands you the token |
 | PAR, DPoP, CIBA | No | Yes | No | No | No |
 | Certified by the OpenID Foundation | No | Yes | – | – | – |
 
@@ -288,6 +357,6 @@ iyi test test/
 cd interop && npm install && node check.mjs
 ```
 
-The first has a provider that lies in every way there is a check for. The second signs in at [oidc-provider](https://github.com/panva/node-oidc-provider), a certified one, with all nine signatures, and signs out there.
+The first has a provider that lies in every way there is a check for. The second signs in at [oidc-provider](https://github.com/panva/node-oidc-provider), a certified one, with all nine signatures, signs out there, and refreshes at one that takes each token only once.
 
 Needs iyi 0.22 and iyi-web 0.7 or later. Apache-2.0.

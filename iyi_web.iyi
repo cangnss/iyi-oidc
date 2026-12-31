@@ -27,9 +27,10 @@ import web/iyi_web/session::{session}
 import client::{Identity, OidcClient, OidcError, OidcKind, Ticket}
 
 # Where a sign-in waits in the session. One for each client, so that Google's
-# and Microsoft's do not take each other's place.
+# and Microsoft's do not take each other's place, nor signing in that of
+# connecting a calendar, which come back to different routes.
 def place(client : OidcClient) : String
-  "_oidc #{client.issuer} #{client.client_id}"
+  "_oidc #{client.issuer} #{client.client_id} #{client.redirect_uri}"
 end
 
 # Sends the browser to the provider. Where that cannot be done, because the

@@ -105,7 +105,7 @@ def object(coded : String) : Hash(String, Any)?
   parsed.nil? ? nil : parsed.as_h?
 end
 
-def bytes(coded : String) : Array(UInt8)?
+pub def bytes(coded : String) : Array(UInt8)?
   plain = decoded(coded)
   plain.nil? ? nil : plain.bytes
 end
